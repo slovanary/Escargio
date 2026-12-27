@@ -26,7 +26,10 @@ import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
 import java.io.File
+import java.io.RandomAccessFile
+import java.net.ServerSocket
 import java.util.Locale
+import kotlin.concurrent.thread
 
 class MainActivity : Activity(), SensorEventListener {
 
@@ -54,6 +57,8 @@ class MainActivity : Activity(), SensorEventListener {
     private var stableFixCount = 0
 
     private lateinit var locationCallback: LocationCallback
+    private var pmtilesFile: File? = null
+    private var serverSocket: ServerSocket? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -118,7 +123,7 @@ class MainActivity : Activity(), SensorEventListener {
         overlay.addView(statusView)
 
         diagView = TextView(this).apply {
-            text = "PMTiles: checking..."
+            text = "PMTiles: starting server..."
             textSize = 10f
             setTextColor(Color.CYAN)
             setPadding(16, 0, 16, 12)
@@ -161,18 +166,19 @@ class MainActivity : Activity(), SensorEventListener {
                 e.printStackTrace()
             }
         }
+        pmtilesFile = destFile
 
-        val pmtilesPath = destFile.absolutePath
-        diagView.text = "SRC: ${srcFile.exists()}  DEST: ${destFile.exists()} (${destFile.length()} B)\n$pmtilesPath"
+        val port = startRangeServer(destFile)
+        diagView.text = "SRC: ${srcFile.exists()} DEST: ${destFile.exists()} (${destFile.length()} B)\nHTTP: 127.0.0.1:$port"
 
-        val url = "pmtiles://file://$pmtilesPath"
+        val url = "http://127.0.0.1:$port/new-hampshire-base.pmtiles"
         val styleJson = """
         {
           "version": 8,
           "sources": {
             "openmaptiles": {
               "type": "vector",
-              "url": "$url"
+              "url": "pmtiles://$url"
             }
           },
           "layers": [
@@ -196,6 +202,73 @@ class MainActivity : Activity(), SensorEventListener {
                 }
             })
         }
+    }
+
+    private fun startRangeServer(file: File): Int {
+        val socket = ServerSocket(0, 0, java.net.InetAddress.getByName("127.0.0.1"))
+        serverSocket = socket
+        val port = socket.localPort
+        thread(start = true) {
+            try {
+                while (!socket.isClosed) {
+                    val client = socket.accept()
+                    thread(start = true) {
+                        try {
+                            client.use { sock ->
+                                val reader = sock.getInputStream().bufferedReader()
+                                val requestLine = reader.readLine() ?: return@use
+                                var rangeHeader: String? = null
+                                while (true) {
+                                    val line = reader.readLine() ?: break
+                                    if (line.isEmpty()) break
+                                    if (line.lowercase().startsWith("range:")) {
+                                        rangeHeader = line.substringAfter(":").trim()
+                                    }
+                                }
+
+                                val out = sock.getOutputStream()
+                                val raf = RandomAccessFile(file, "r")
+                                val total = raf.length()
+
+                                if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+                                    val spec = rangeHeader.removePrefix("bytes=")
+                                    val parts = spec.split("-")
+                                    val start = parts[0].toLongOrNull() ?: 0L
+                                    val end = parts.getOrNull(1)?.toLongOrNull()?.takeIf { it in start until total } ?: (total - 1)
+                                    val len = (end - start + 1).toInt()
+                                    val buf = ByteArray(len)
+                                    raf.seek(start)
+                                    raf.readFully(buf)
+                                    val header = "HTTP/1.1 206 Partial Content\r\n" +
+                                        "Content-Type: application/octet-stream\r\n" +
+                                        "Accept-Ranges: bytes\r\n" +
+                                        "Content-Range: bytes $start-$end/$total\r\n" +
+                                        "Content-Length: $len\r\n" +
+                                        "Connection: close\r\n\r\n"
+                                    out.write(header.toByteArray())
+                                    out.write(buf)
+                                } else {
+                                    val header = "HTTP/1.1 200 OK\r\n" +
+                                        "Content-Type: application/octet-stream\r\n" +
+                                        "Accept-Ranges: bytes\r\n" +
+                                        "Content-Length: $total\r\n" +
+                                        "Connection: close\r\n\r\n"
+                                    out.write(header.toByteArray())
+                                    val buf = ByteArray(8192)
+                                    var read: Int
+                                    while (raf.read(buf).also { read = it } > 0) {
+                                        out.write(buf, 0, read)
+                                    }
+                                }
+                                out.flush()
+                                raf.close()
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        return port
     }
 
     private fun startImu() {
@@ -277,6 +350,7 @@ class MainActivity : Activity(), SensorEventListener {
         fusedClient.removeLocationUpdates(locationCallback)
         sensorManager.unregisterListener(this)
         mapView.onDestroy()
+        try { serverSocket?.close() } catch (_: Exception) {}
     }
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
