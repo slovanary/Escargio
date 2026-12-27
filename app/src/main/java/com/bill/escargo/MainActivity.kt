@@ -52,48 +52,50 @@ class MainActivity : Activity(), SensorEventListener {
     private var imuOnlyMode = false
     private var stableFixCount = 0
 
-    private val locationCallback: LocationCallback = object : LocationCallback() {
-        override fun onLocationResult(result: LocationResult) {
-            if (imuOnlyMode) return
-            val loc = result.lastLocation ?: return
-            val point = LatLng(loc.latitude, loc.longitude)
-            val gpsSpeedKmh = loc.speed * 3.6f
-            val gpsBearing = if (loc.hasBearing()) loc.bearing else headingDeg.toFloat()
-
-            anchorLat = loc.latitude
-            anchorLon = loc.longitude
-            headingDeg = gpsBearing.toDouble()
-            speedMps = loc.speed.toDouble()
-            northMeters = 0.0
-            eastMeters = 0.0
-
-            val map = mapLibreMap
-            if (map != null) {
-                val builder = CameraPosition.Builder().target(point)
-                if (firstFix) {
-                    builder.zoom(14.0)
-                    firstFix = false
-                }
-                map.cameraPosition = builder.build()
-            }
-
-            statusView.text = String.format(
-                Locale.US,
-                "GPS: %.6f, %.6f\nSPD: %.1f km/h HDG: %.1f° ACC: %.1f m",
-                loc.latitude, loc.longitude, gpsSpeedKmh, gpsBearing, loc.accuracy
-            )
-
-            if (loc.accuracy < 15f) stableFixCount++ else stableFixCount = 0
-            if (stableFixCount >= 3 && !imuOnlyMode) {
-                imuOnlyMode = true
-                fusedClient.removeLocationUpdates(locationCallback)
-            }
-        }
-    }
+    private lateinit var locationCallback: LocationCallback
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         MapLibre.getInstance(this)
+
+        locationCallback = object : LocationCallback() {
+            override fun onLocationResult(result: LocationResult) {
+                if (imuOnlyMode) return
+                val loc = result.lastLocation ?: return
+                val point = LatLng(loc.latitude, loc.longitude)
+                val gpsSpeedKmh = loc.speed * 3.6f
+                val gpsBearing = if (loc.hasBearing()) loc.bearing else headingDeg.toFloat()
+
+                anchorLat = loc.latitude
+                anchorLon = loc.longitude
+                headingDeg = gpsBearing.toDouble()
+                speedMps = loc.speed.toDouble()
+                northMeters = 0.0
+                eastMeters = 0.0
+
+                val map = mapLibreMap
+                if (map != null) {
+                    val builder = CameraPosition.Builder().target(point)
+                    if (firstFix) {
+                        builder.zoom(14.0)
+                        firstFix = false
+                    }
+                    map.cameraPosition = builder.build()
+                }
+
+                statusView.text = String.format(
+                    Locale.US,
+                    "GPS: %.6f, %.6f\nSPD: %.1f km/h HDG: %.1f° ACC: %.1f m",
+                    loc.latitude, loc.longitude, gpsSpeedKmh, gpsBearing, loc.accuracy
+                )
+
+                if (loc.accuracy < 15f) stableFixCount++ else stableFixCount = 0
+                if (stableFixCount >= 3 && !imuOnlyMode) {
+                    imuOnlyMode = true
+                    fusedClient.removeLocationUpdates(locationCallback)
+                }
+            }
+        }
 
         val root = FrameLayout(this)
         mapView = MapView(this)
@@ -171,12 +173,14 @@ class MainActivity : Activity(), SensorEventListener {
         mapView.getMapAsync { map: MapLibreMap ->
             mapLibreMap = map
             val styleBuilder: Style.Builder = Style.Builder().fromJson(styleJson)
-            map.setStyle(styleBuilder) { style: Style ->
-                map.cameraPosition = CameraPosition.Builder()
-                    .target(LatLng(42.86, -71.49))
-                    .zoom(14.0)
-                    .build()
-            }
+            map.setStyle(styleBuilder, object : Style.OnStyleLoaded {
+                override fun onStyleLoaded(style: Style) {
+                    map.cameraPosition = CameraPosition.Builder()
+                        .target(LatLng(42.86, -71.49))
+                        .zoom(14.0)
+                        .build()
+                }
+            })
         }
     }
 
