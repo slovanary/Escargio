@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.ImageFormat
+import android.graphics.drawable.ColorDrawable
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -21,6 +22,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.view.Gravity
+import android.view.View
+import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -39,6 +43,7 @@ import org.osmdroid.tileprovider.util.SimpleRegisterReceiver
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
+import org.osmdroid.views.overlay.Polyline
 import java.io.File
 import java.nio.ByteBuffer
 import java.util.Locale
@@ -49,10 +54,15 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var map: MapView
     private lateinit var statusView: TextView
     private lateinit var modeView: TextView
+    private lateinit var headingButton: Button
     private var marker: Marker? = null
+    private var trail: Polyline? = null
+    private var trailPoints = mutableListOf<GeoPoint>()
     private var firstFix = true
     private var distanceMeters = 0.0
     private var lastPoint: GeoPoint? = null
+
+    private var headingUpMode = true
 
     private val fusedClient by lazy { LocationServices.getFusedLocationProviderClient(this) }
 
@@ -79,7 +89,6 @@ class MainActivity : Activity(), SensorEventListener {
     private var gyroCalibrated = false
     private var stillFrames = 0
 
-    // Camera state
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
@@ -93,6 +102,7 @@ class MainActivity : Activity(), SensorEventListener {
     private var prevFrame: IntArray? = null
     private var lastFrameTimeMs = 0L
     private var visualValidFrames = 0
+    private var meanLuma = 0.0
 
     private val locationCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
@@ -100,13 +110,8 @@ class MainActivity : Activity(), SensorEventListener {
             val loc = result.lastLocation ?: return
             val point = GeoPoint(loc.latitude, loc.longitude)
 
-            if (marker == null) {
-                marker = Marker(map).apply {
-                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
-                }
-                map.overlays.add(marker)
-            }
-            marker?.position = point
+            updateMarker(point, if (loc.hasBearing()) loc.bearing else headingDeg.toFloat())
+            addTrailPoint(point)
 
             lastPoint?.let { prev ->
                 val dist = prev.distanceToAsDouble(point)
@@ -124,11 +129,7 @@ class MainActivity : Activity(), SensorEventListener {
             northMeters = 0.0
             eastMeters = 0.0
 
-            if (gpsSpeedKmh > 5f && loc.hasBearing()) {
-                map.setMapOrientation(-gpsBearing)
-            } else if (gpsSpeedKmh <= 2f) {
-                map.setMapOrientation(0f)
-            }
+            applyOrientation(gpsSpeedKmh, gpsBearing)
 
             if (firstFix) {
                 map.controller.setZoom(14.0)
@@ -147,6 +148,43 @@ class MainActivity : Activity(), SensorEventListener {
 
             if (loc.accuracy < 15f) stableFixCount++ else stableFixCount = 0
             if (stableFixCount >= 3 && !imuOnlyMode) switchToImuOnly()
+        }
+    }
+
+    private fun updateMarker(point: GeoPoint, bearing: Float) {
+        if (marker == null) {
+            marker = Marker(map).apply {
+                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                title = "Current location"
+            }
+            map.overlays.add(marker)
+        }
+        marker?.position = point
+        marker?.rotation = -bearing
+    }
+
+    private fun addTrailPoint(point: GeoPoint) {
+        trailPoints.add(point)
+        if (trailPoints.size > 500) trailPoints.removeAt(0)
+        if (trail == null) {
+            trail = Polyline(map).apply {
+                outlinePaint.color = Color.argb(180, 30, 120, 255)
+                outlinePaint.strokeWidth = 8f
+            }
+            map.overlays.add(0, trail)
+        }
+        trail?.setPoints(trailPoints)
+    }
+
+    private fun applyOrientation(speedKmh: Float, bearing: Float) {
+        if (!headingUpMode) {
+            map.setMapOrientation(0f)
+            return
+        }
+        if (speedKmh > 5f) {
+            map.setMapOrientation(-bearing)
+        } else if (speedKmh <= 2f) {
+            map.setMapOrientation(0f)
         }
     }
 
@@ -194,6 +232,8 @@ class MainActivity : Activity(), SensorEventListener {
             controller.setZoom(14.0)
             controller.setCenter(GeoPoint(42.86, -71.49))
             isTilesScaledToDpi = true
+            // Dark-ish background when tiles missing
+            setBackgroundColor(Color.rgb(30, 30, 30))
         }
 
         root.addView(map, FrameLayout.LayoutParams(
@@ -201,9 +241,10 @@ class MainActivity : Activity(), SensorEventListener {
             FrameLayout.LayoutParams.MATCH_PARENT
         ))
 
+        // Top overlay
         val overlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.argb(210, 0, 0, 0))
+            setBackgroundColor(Color.argb(190, 0, 0, 0))
         }
 
         modeView = TextView(this).apply {
@@ -227,6 +268,41 @@ class MainActivity : Activity(), SensorEventListener {
             FrameLayout.LayoutParams.WRAP_CONTENT
         ))
 
+        // Heading-up toggle button (top-right)
+        headingButton = Button(this).apply {
+            text = "HDG UP"
+            textSize = 12f
+            setOnClickListener {
+                headingUpMode = !headingUpMode
+                text = if (headingUpMode) "HDG UP" else "N UP"
+                if (!headingUpMode) map.setMapOrientation(0f)
+            }
+        }
+        val btnParams = FrameLayout.LayoutParams(
+            200,
+            120,
+            Gravity.TOP or Gravity.END
+        ).apply { topMargin = 200; marginEnd = 20 }
+        root.addView(headingButton, btnParams)
+
+        // Zoom buttons (bottom-right)
+        val zoomIn = Button(this).apply {
+            text = "+"
+            textSize = 22f
+            setOnClickListener { map.controller.zoomIn() }
+        }
+        val zoomOut = Button(this).apply {
+            text = "−"
+            textSize = 22f
+            setOnClickListener { map.controller.zoomOut() }
+        }
+        root.addView(zoomIn, FrameLayout.LayoutParams(110, 110, Gravity.BOTTOM or Gravity.END).apply {
+            bottomMargin = 200; marginEnd = 20
+        })
+        root.addView(zoomOut, FrameLayout.LayoutParams(110, 110, Gravity.BOTTOM or Gravity.END).apply {
+            bottomMargin = 80; marginEnd = 20
+        })
+
         setContentView(root)
 
         val needed = mutableListOf<String>()
@@ -247,7 +323,6 @@ class MainActivity : Activity(), SensorEventListener {
         startCamera()
     }
 
-    // ---------------- IMU ----------------
     private fun startImu() {
         sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
@@ -279,7 +354,6 @@ class MainActivity : Activity(), SensorEventListener {
                     val dt = if (lastSensorTimeNs == 0L) 0.02 else (event.timestamp - lastSensorTimeNs) / 1e9
                     lastSensorTimeNs = event.timestamp
                     val gyroDelta = Math.toDegrees((gz - gyroBiasZ) * dt)
-                    // Blend gyro with visual yaw correction
                     headingDeg = (headingDeg + gyroDelta + visualYawRate * dt + 360.0) % 360.0
                 }
             }
@@ -306,7 +380,6 @@ class MainActivity : Activity(), SensorEventListener {
                             stillFrames = 0
                         }
 
-                        // Blend IMU speed with visual speed when valid
                         val effSpeed = if (visualValidFrames > 3) 0.7 * speedMps + 0.3 * visualSpeedMps else speedMps
                         val ds = effSpeed * dt
                         val dNorth = ds * cos(hRad)
@@ -318,15 +391,16 @@ class MainActivity : Activity(), SensorEventListener {
                         val lat = anchorLat + northMeters / 111320.0
                         val lon = anchorLon + eastMeters / (111320.0 * cos(Math.toRadians(anchorLat)))
                         val point = GeoPoint(lat, lon)
-                        marker?.position = point
-                        if (effSpeed * 3.6 > 5.0) map.setMapOrientation(-headingDeg.toFloat())
+                        updateMarker(point, headingDeg.toFloat())
+                        addTrailPoint(point)
+                        applyOrientation((effSpeed * 3.6).toFloat(), headingDeg.toFloat())
                         map.controller.setCenter(point)
                         map.invalidate()
 
                         statusView.text = String.format(
                             Locale.US,
-                            "IMU+V LAT: %.6f LON: %.6f\nSPD: %.1f km/h HDG: %.1f°\nVIS SPD: %.1f  VIS YAW: %.2f\nDIST: %.0f m",
-                            lat, lon, effSpeed * 3.6, headingDeg, visualSpeedMps * 3.6, visualYawRate, distanceMeters
+                            "IMU+V LAT: %.6f LON: %.6f\nSPD: %.1f km/h HDG: %.1f°\nVIS SPD: %.1f  VIS YAW: %.2f  LUMA: %.0f\nDIST: %.0f m",
+                            lat, lon, effSpeed * 3.6, headingDeg, visualSpeedMps * 3.6, visualYawRate, meanLuma, distanceMeters
                         )
                     }
                 }
@@ -336,7 +410,6 @@ class MainActivity : Activity(), SensorEventListener {
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
-    // ---------------- Camera + Optical Flow ----------------
     private fun startCamera() {
         val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         try {
@@ -375,6 +448,9 @@ class MainActivity : Activity(), SensorEventListener {
                     val previewSurface = imageReader?.surface ?: return
                     val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                         addTarget(previewSurface)
+                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                        set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 2)
+                        set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
                     }.build()
                     camera.createCaptureSession(
                         listOf(previewSurface),
@@ -401,7 +477,6 @@ class MainActivity : Activity(), SensorEventListener {
         val height = image.height
         val rowStride = plane.rowStride
 
-        // Downsample to 32x24 luminance grid
         val gw = 32
         val gh = 24
         val cur = IntArray(gw * gh)
@@ -422,8 +497,8 @@ class MainActivity : Activity(), SensorEventListener {
         }
 
         val n = gw * gh
-        val mean = sum.toDouble() / n
-        val variance = sumSq.toDouble() / n - mean * mean
+        meanLuma = sum.toDouble() / n
+        val variance = sumSq.toDouble() / n - meanLuma * meanLuma
         val contrast = sqrt(variance)
 
         val prev = prevFrame
@@ -432,22 +507,22 @@ class MainActivity : Activity(), SensorEventListener {
         val dt = if (lastFrameTimeMs == 0L) 0.033 else (nowMs - lastFrameTimeMs) / 1000.0
         lastFrameTimeMs = nowMs
 
-        if (prev == null || contrast < 12.0 || !imuOnlyMode) {
+        val minContrast = if (meanLuma < 60.0) 4.0 else 12.0
+        if (prev == null || contrast < minContrast || !imuOnlyMode) {
             visualValidFrames = 0
             return
         }
 
-        // Block matching on central region to find dx, dy and radial expansion
         var totalDx = 0.0
-        var totalDy = 0.0
         var totalExpansion = 0.0
         var blocks = 0
         val blockSize = 4
         val search = 3
         val cx = gw / 2.0
         val cy = gh / 2.0
+        val startRow = if (meanLuma < 60.0) gh / 2 else 4
 
-        for (by in 4 until gh - 4 step blockSize) {
+        for (by in startRow until gh - 4 step blockSize) {
             for (bx in 4 until gw - 4 step blockSize) {
                 var bestDiff = Int.MAX_VALUE
                 var bestDx = 0
@@ -471,40 +546,35 @@ class MainActivity : Activity(), SensorEventListener {
                         }
                     }
                 }
-                if (bestDiff < blockSize * blockSize * 25) {
+                val diffLimit = if (meanLuma < 60.0) 15 else 25
+                if (bestDiff < blockSize * blockSize * diffLimit) {
                     val bxCenter = bx + blockSize / 2.0
                     val byCenter = by + blockSize / 2.0
                     val rx = bxCenter - cx
                     val ry = byCenter - cy
                     val r = hypot(rx, ry) + 1e-3
-                    // Radial component of flow
                     val radialFlow = (bestDx * rx + bestDy * ry) / r
                     totalExpansion += radialFlow / r
                     totalDx += bestDx
-                    totalDy += bestDy
                     blocks++
                 }
             }
         }
 
-        if (blocks < 10) {
+        if (blocks < 6) {
             visualValidFrames = 0
             return
         }
 
         val avgDx = totalDx / blocks
-        val avgDy = totalDy / blocks
         val avgExpansion = totalExpansion / blocks
 
-        // Horizontal flow → yaw rate (deg/s); positive dx means scene moves right = yaw left
         visualYawRate = -(avgDx / focalPx) * (180.0 / PI) / dt
-        // Expansion → forward speed: v ≈ expansion * camHeight * focalPx / (gw * dt)
         val vVis = avgExpansion * camHeightM * focalPx / dt
         visualSpeedMps = vVis.coerceIn(-2.0, 40.0)
         visualValidFrames++
     }
 
-    // ---------------- GPS ----------------
     private fun startLocationUpdates() {
         val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000L)
             .setMinUpdateIntervalMillis(500L)
