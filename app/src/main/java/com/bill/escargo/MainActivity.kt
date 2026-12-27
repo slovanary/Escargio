@@ -26,12 +26,8 @@ import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
-import org.maplibre.android.style.layers.LineLayer
-import org.maplibre.android.style.layers.PropertyFactory
-import org.maplibre.android.style.sources.VectorSource
 import java.io.File
 import java.util.Locale
-import kotlin.math.*
 
 class MainActivity : Activity(), SensorEventListener {
 
@@ -41,8 +37,6 @@ class MainActivity : Activity(), SensorEventListener {
     private var firstFix = true
     private var distanceMeters = 0.0
     private var lastPoint: LatLng? = null
-    private var trailPoints = mutableListOf<LatLng>()
-    private var trailLayer: LineLayer? = null
 
     private val fusedClient by lazy { LocationServices.getFusedLocationProviderClient(this) }
 
@@ -60,7 +54,6 @@ class MainActivity : Activity(), SensorEventListener {
     private var northMeters = 0.0
     private var eastMeters = 0.0
     private var lastSensorTimeNs = 0L
-
     private var gyroBiasZ = 0.0
     private var gyroCalibCount = 0
     private var gyroCalibSum = 0.0
@@ -79,7 +72,6 @@ class MainActivity : Activity(), SensorEventListener {
                 if (dist > 1.0 && dist < 50.0) distanceMeters += dist
             }
             lastPoint = point
-            addTrailPoint(point)
 
             val gpsSpeedKmh = loc.speed * 3.6f
             val gpsBearing = if (loc.hasBearing()) loc.bearing else headingDeg.toFloat()
@@ -120,23 +112,15 @@ class MainActivity : Activity(), SensorEventListener {
         val lonDiff = Math.toRadians(b.longitude - a.longitude)
         val lat1 = Math.toRadians(a.latitude)
         val lat2 = Math.toRadians(b.latitude)
-        val h = sin(latDiff / 2).pow(2) + cos(lat1) * cos(lat2) * sin(lonDiff / 2).pow(2)
-        return 6371000.0 * 2 * asin(sqrt(h))
-    }
-
-    private fun addTrailPoint(point: LatLng) {
-        trailPoints.add(point)
-        if (trailPoints.size > 500) trailPoints.removeAt(0)
-        trailLayer?.setProperties(PropertyFactory.lineColor(Color.argb(180, 30, 120, 255)))
+        val h = kotlin.math.sin(latDiff / 2).pow(2) + kotlin.math.cos(lat1) * kotlin.math.cos(lat2) * kotlin.math.sin(lonDiff / 2).pow(2)
+        return 6371000.0 * 2 * kotlin.math.asin(kotlin.math.sqrt(h))
     }
 
     private fun applyOrientation(speedKmh: Float, bearing: Float) {
         if (!headingUpMode) return
         if (speedKmh > 5f) {
             mapView.getMapAsync { map ->
-                map.cameraPosition = CameraPosition.Builder()
-                    .bearing(bearing.toDouble())
-                    .build()
+                map.cameraPosition = CameraPosition.Builder().bearing(bearing.toDouble()).build()
             }
         } else if (speedKmh <= 2f) {
             mapView.getMapAsync { map ->
@@ -223,7 +207,21 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     private fun setupMap() {
-        val pmtilesPath = "/storage/emulated/0/osmdroid/new-hampshire-base.pmtiles"
+        val srcFile = File("/storage/emulated/0/osmdroid/new-hampshire-base.pmtiles")
+        val destFile = File(filesDir, "new-hampshire-base.pmtiles")
+        if (!destFile.exists() && srcFile.exists()) {
+            try {
+                srcFile.inputStream().use { input ->
+                    destFile.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }
+        val pmtilesPath = destFile.absolutePath
+
         val styleJson = """
         {
           "version": 8,
@@ -234,87 +232,20 @@ class MainActivity : Activity(), SensorEventListener {
             }
           },
           "layers": [
-            {
-              "id": "background",
-              "type": "background",
-              "paint": { "background-color": "#f8f4f0" }
-            },
-            {
-              "id": "water",
-              "type": "fill",
-              "source": "openmaptiles",
-              "source-layer": "water",
-              "paint": { "fill-color": "#a0c8f0" }
-            },
-            {
-              "id": "waterway",
-              "type": "line",
-              "source": "openmaptiles",
-              "source-layer": "waterway",
-              "paint": { "line-color": "#a0c8f0", "line-width": 1 }
-            },
-            {
-              "id": "building",
-              "type": "fill",
-              "source": "openmaptiles",
-              "source-layer": "building",
-              "paint": { "fill-color": "#e6e2dd", "fill-outline-color": "#d0ccc5" }
-            },
-            {
-              "id": "transportation",
-              "type": "line",
-              "source": "openmaptiles",
-              "source-layer": "transportation",
-              "paint": {
-                "line-color": "#ffffff",
-                "line-width": { "stops": [[7, 0.5], [14, 4]] }
-              }
-            },
-            {
-              "id": "transportation_name",
-              "type": "symbol",
-              "source": "openmaptiles",
-              "source-layer": "transportation_name",
-              "layout": {
-                "text-field": "{name}",
-                "text-size": 12
-              },
-              "paint": { "text-color": "#333333" }
-            },
-            {
-              "id": "place",
-              "type": "symbol",
-              "source": "openmaptiles",
-              "source-layer": "place",
-              "layout": {
-                "text-field": "{name}",
-                "text-size": 14
-              },
-              "paint": { "text-color": "#222222" }
-            },
-            {
-              "id": "poi",
-              "type": "symbol",
-              "source": "openmaptiles",
-              "source-layer": "poi",
-              "layout": {
-                "text-field": "{name}",
-                "text-size": 11
-              },
-              "paint": { "text-color": "#666666" }
-            }
+            { "id": "background", "type": "background", "paint": { "background-color": "#f8f4f0" } },
+            { "id": "water", "type": "fill", "source": "openmaptiles", "source-layer": "water", "paint": { "fill-color": "#a0c8f0" } },
+            { "id": "waterway", "type": "line", "source": "openmaptiles", "source-layer": "waterway", "paint": { "line-color": "#a0c8f0", "line-width": 1 } },
+            { "id": "building", "type": "fill", "source": "openmaptiles", "source-layer": "building", "paint": { "fill-color": "#e6e2dd", "fill-outline-color": "#d0ccc5" } },
+            { "id": "transportation", "type": "line", "source": "openmaptiles", "source-layer": "transportation", "paint": { "line-color": "#ffffff", "line-width": { "stops": [[7, 0.5], [14, 4]] } } },
+            { "id": "transportation_name", "type": "symbol", "source": "openmaptiles", "source-layer": "transportation_name", "layout": { "text-field": "{name}", "text-size": 12 }, "paint": { "text-color": "#333333" } },
+            { "id": "place", "type": "symbol", "source": "openmaptiles", "source-layer": "place", "layout": { "text-field": "{name}", "text-size": 14 }, "paint": { "text-color": "#222222" } },
+            { "id": "poi", "type": "symbol", "source": "openmaptiles", "source-layer": "poi", "layout": { "text-field": "{name}", "text-size": 11 }, "paint": { "text-color": "#666666" } }
           ]
         }
         """.trimIndent()
 
         mapView.getMapAsync { map ->
-            map.setStyle(Style.Builder().fromJson(styleJson)) { style ->
-                val source = VectorSource("openmaptiles", "pmtiles://file://$pmtilesPath")
-                style.addSource(source)
-                trailLayer = LineLayer("trail", "openmaptiles").withProperties(
-                    PropertyFactory.lineColor(Color.argb(180, 30, 120, 255)),
-                    PropertyFactory.lineWidth(4f)
-                )
+            map.setStyle(Style.Builder().fromJson(styleJson)) {
                 map.cameraPosition = CameraPosition.Builder()
                     .target(LatLng(42.86, -71.49))
                     .zoom(14.0)
@@ -365,15 +296,15 @@ class MainActivity : Activity(), SensorEventListener {
                         val ay = event.values[1].toDouble()
                         val az = event.values[2].toDouble()
                         val hRad = Math.toRadians(headingDeg)
-                        val fwdX = sin(hRad)
-                        val fwdY = cos(hRad)
+                        val fwdX = kotlin.math.sin(hRad)
+                        val fwdY = kotlin.math.cos(hRad)
                         val wx = rotationMatrix[0] * ax + rotationMatrix[1] * ay + rotationMatrix[2] * az
                         val wy = rotationMatrix[3] * ax + rotationMatrix[4] * ay + rotationMatrix[5] * az
                         val aFwd = wx * fwdX + wy * fwdY
                         speedMps += aFwd * dt
                         if (speedMps < 0) speedMps = 0.0
 
-                        if (abs(aFwd) < 0.15 && abs(speedMps) < 0.3) {
+                        if (kotlin.math.abs(aFwd) < 0.15 && kotlin.math.abs(speedMps) < 0.3) {
                             stillFrames++
                             if (stillFrames > 25) speedMps = 0.0
                         } else {
@@ -381,14 +312,13 @@ class MainActivity : Activity(), SensorEventListener {
                         }
 
                         val ds = speedMps * dt
-                        northMeters += ds * cos(hRad)
-                        eastMeters += ds * sin(hRad)
+                        northMeters += ds * kotlin.math.cos(hRad)
+                        eastMeters += ds * kotlin.math.sin(hRad)
                         distanceMeters += ds
 
                         val lat = anchorLat + northMeters / 111320.0
-                        val lon = anchorLon + eastMeters / (111320.0 * cos(Math.toRadians(anchorLat)))
+                        val lon = anchorLon + eastMeters / (111320.0 * kotlin.math.cos(Math.toRadians(anchorLat)))
                         val point = LatLng(lat, lon)
-                        addTrailPoint(point)
 
                         mapView.getMapAsync { map ->
                             map.cameraPosition = CameraPosition.Builder().target(point).build()
