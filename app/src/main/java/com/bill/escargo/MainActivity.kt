@@ -22,6 +22,7 @@ import com.google.android.gms.location.Priority
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.geometry.LatLng
+import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
 import java.io.File
@@ -31,7 +32,9 @@ class MainActivity : Activity(), SensorEventListener {
 
     private lateinit var mapView: MapView
     private lateinit var statusView: TextView
+    private var mapLibreMap: MapLibreMap? = null
     private var firstFix = true
+
     private val fusedClient by lazy { LocationServices.getFusedLocationProviderClient(this) }
     private val sensorManager by lazy { getSystemService(Context.SENSOR_SERVICE) as SensorManager }
 
@@ -49,7 +52,7 @@ class MainActivity : Activity(), SensorEventListener {
     private var imuOnlyMode = false
     private var stableFixCount = 0
 
-    private val locationCallback = object : LocationCallback() {
+    private val locationCallback: LocationCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
             if (imuOnlyMode) return
             val loc = result.lastLocation ?: return
@@ -64,13 +67,14 @@ class MainActivity : Activity(), SensorEventListener {
             northMeters = 0.0
             eastMeters = 0.0
 
-            mapView.getMapAsync { map ->
+            val map = mapLibreMap
+            if (map != null) {
+                val builder = CameraPosition.Builder().target(point)
                 if (firstFix) {
-                    map.cameraPosition = CameraPosition.Builder().target(point).zoom(14.0).build()
+                    builder.zoom(14.0)
                     firstFix = false
-                } else {
-                    map.cameraPosition = CameraPosition.Builder().target(point).build()
                 }
+                map.cameraPosition = builder.build()
             }
 
             statusView.text = String.format(
@@ -135,8 +139,8 @@ class MainActivity : Activity(), SensorEventListener {
         val destFile = File(filesDir, "new-hampshire-base.pmtiles")
         if (!destFile.exists() && srcFile.exists()) {
             try {
-                srcFile.inputStream().use { input ->
-                    destFile.outputStream().use { output ->
+                srcFile.inputStream().use { input: java.io.InputStream ->
+                    destFile.outputStream().use { output: java.io.OutputStream ->
                         input.copyTo(output)
                     }
                 }
@@ -164,8 +168,10 @@ class MainActivity : Activity(), SensorEventListener {
         }
         """.trimIndent()
 
-        mapView.getMapAsync { map ->
-            map.setStyle(Style.Builder().fromJson(styleJson)) {
+        mapView.getMapAsync { map: MapLibreMap ->
+            mapLibreMap = map
+            val styleBuilder: Style.Builder = Style.Builder().fromJson(styleJson)
+            map.setStyle(styleBuilder) { style: Style ->
                 map.cameraPosition = CameraPosition.Builder()
                     .target(LatLng(42.86, -71.49))
                     .zoom(14.0)
@@ -216,9 +222,7 @@ class MainActivity : Activity(), SensorEventListener {
                     val lat = anchorLat + northMeters / 111320.0
                     val lon = anchorLon + eastMeters / (111320.0 * kotlin.math.cos(Math.toRadians(anchorLat)))
                     val point = LatLng(lat, lon)
-                    mapView.getMapAsync { map ->
-                        map.cameraPosition = CameraPosition.Builder().target(point).build()
-                    }
+                    mapLibreMap?.cameraPosition = CameraPosition.Builder().target(point).build()
                     statusView.text = String.format(
                         Locale.US,
                         "IMU LAT: %.6f LON: %.6f\nSPD: %.1f km/h HDG: %.1f°",
