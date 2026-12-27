@@ -32,6 +32,7 @@ class MainActivity : Activity(), SensorEventListener {
 
     private lateinit var mapView: MapView
     private lateinit var statusView: TextView
+    private lateinit var diagView: TextView
     private var mapLibreMap: MapLibreMap? = null
     private var firstFix = true
 
@@ -112,9 +113,18 @@ class MainActivity : Activity(), SensorEventListener {
             text = "Waiting for GPS..."
             textSize = 12f
             setTextColor(Color.YELLOW)
-            setPadding(16, 12, 16, 12)
+            setPadding(16, 12, 16, 4)
         }
         overlay.addView(statusView)
+
+        diagView = TextView(this).apply {
+            text = "PMTiles: checking..."
+            textSize = 10f
+            setTextColor(Color.CYAN)
+            setPadding(16, 0, 16, 12)
+        }
+        overlay.addView(diagView)
+
         root.addView(overlay, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.WRAP_CONTENT
@@ -139,6 +149,7 @@ class MainActivity : Activity(), SensorEventListener {
     private fun setupMap() {
         val srcFile = File("/storage/emulated/0/osmdroid/new-hampshire-base.pmtiles")
         val destFile = File(filesDir, "new-hampshire-base.pmtiles")
+
         if (!destFile.exists() && srcFile.exists()) {
             try {
                 srcFile.inputStream().use { input: java.io.InputStream ->
@@ -150,15 +161,18 @@ class MainActivity : Activity(), SensorEventListener {
                 e.printStackTrace()
             }
         }
-        val pmtilesPath = destFile.absolutePath
 
+        val pmtilesPath = destFile.absolutePath
+        diagView.text = "SRC: ${srcFile.exists()}  DEST: ${destFile.exists()} (${destFile.length()} B)\n$pmtilesPath"
+
+        val url = "pmtiles://file://$pmtilesPath"
         val styleJson = """
         {
           "version": 8,
           "sources": {
             "openmaptiles": {
               "type": "vector",
-              "url": "pmtiles://file://$pmtilesPath"
+              "url": "$url"
             }
           },
           "layers": [
