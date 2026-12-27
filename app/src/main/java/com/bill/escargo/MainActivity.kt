@@ -5,11 +5,21 @@ import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.ImageFormat
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.media.Image
+import android.media.ImageReader
 import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -30,6 +40,7 @@ import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
 import java.io.File
+import java.nio.ByteBuffer
 import java.util.Locale
 import kotlin.math.*
 
@@ -45,31 +56,43 @@ class MainActivity : Activity(), SensorEventListener {
 
     private val fusedClient by lazy { LocationServices.getFusedLocationProviderClient(this) }
 
-    // Mode state
     private var imuOnlyMode = false
     private var stableFixCount = 0
 
-    // IMU state
     private val sensorManager by lazy { getSystemService(Context.SENSOR_SERVICE) as SensorManager }
     private val rotationMatrix = FloatArray(9)
     private var hasRotation = false
 
-    private var headingDeg = 0.0        // Current heading in degrees
-    private var speedMps = 0.0          // Forward speed
+    private var headingDeg = 0.0
+    private var speedMps = 0.0
+    private var visualSpeedMps = 0.0
+    private var visualYawRate = 0.0
     private var anchorLat = 42.86
     private var anchorLon = -71.49
     private var northMeters = 0.0
     private var eastMeters = 0.0
     private var lastSensorTimeNs = 0L
 
-    // Gyro bias calibration
     private var gyroBiasZ = 0.0
     private var gyroCalibCount = 0
     private var gyroCalibSum = 0.0
     private var gyroCalibrated = false
-
-    // ZUPT counter
     private var stillFrames = 0
+
+    // Camera state
+    private var cameraDevice: CameraDevice? = null
+    private var captureSession: CameraCaptureSession? = null
+    private var imageReader: ImageReader? = null
+    private var cameraThread: HandlerThread? = null
+    private var cameraHandler: Handler? = null
+    private var camW = 160
+    private var camH = 120
+    private var focalPx = 160f
+    private var camHeightM = 1.2
+
+    private var prevFrame: IntArray? = null
+    private var lastFrameTimeMs = 0L
+    private var visualValidFrames = 0
 
     private val locationCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
@@ -94,7 +117,6 @@ class MainActivity : Activity(), SensorEventListener {
             val gpsSpeedKmh = loc.speed * 3.6f
             val gpsBearing = if (loc.hasBearing()) loc.bearing else headingDeg.toFloat()
 
-            // Update anchor for IMU
             anchorLat = loc.latitude
             anchorLon = loc.longitude
             headingDeg = gpsBearing.toDouble()
@@ -123,22 +145,15 @@ class MainActivity : Activity(), SensorEventListener {
                 loc.latitude, loc.longitude, gpsSpeedKmh, gpsBearing, loc.accuracy, distanceMeters
             )
 
-            // Once we have 3 good fixes, turn GPS off and switch to IMU
-            if (loc.accuracy < 15f) {
-                stableFixCount++
-            } else {
-                stableFixCount = 0
-            }
-            if (stableFixCount >= 3 && !imuOnlyMode) {
-                switchToImuOnly()
-            }
+            if (loc.accuracy < 15f) stableFixCount++ else stableFixCount = 0
+            if (stableFixCount >= 3 && !imuOnlyMode) switchToImuOnly()
         }
     }
 
     private fun switchToImuOnly() {
         imuOnlyMode = true
         fusedClient.removeLocationUpdates(locationCallback)
-        modeView.text = "MODE: IMU ONLY (GPS OFF)"
+        modeView.text = "MODE: IMU + VISUAL (GPS OFF)"
         modeView.setTextColor(Color.RED)
     }
 
@@ -214,34 +229,35 @@ class MainActivity : Activity(), SensorEventListener {
 
         setContentView(root)
 
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(
-                arrayOf(
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION
-                ),
-                1001
-            )
-        } else {
-            startAll()
+        val needed = mutableListOf<String>()
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.ACCESS_FINE_LOCATION)
+            needed.add(Manifest.permission.ACCESS_COARSE_LOCATION)
         }
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.CAMERA)
+        }
+
+        if (needed.isNotEmpty()) requestPermissions(needed.toTypedArray(), 1001) else startAll()
     }
 
     private fun startAll() {
         startLocationUpdates()
         startImu()
+        startCamera()
     }
 
     // ---------------- IMU ----------------
     private fun startImu() {
-        val rot = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-        if (rot != null) sensorManager.registerListener(this, rot, SensorManager.SENSOR_DELAY_GAME)
-        val gyro = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
-        if (gyro != null) sensorManager.registerListener(this, gyro, SensorManager.SENSOR_DELAY_GAME)
-        val accel = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
-        if (accel != null) sensorManager.registerListener(this, accel, SensorManager.SENSOR_DELAY_GAME)
+        sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+        }
+        sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+        }
+        sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+        }
     }
 
     override fun onSensorChanged(event: SensorEvent) {
@@ -262,53 +278,55 @@ class MainActivity : Activity(), SensorEventListener {
                 } else if (imuOnlyMode) {
                     val dt = if (lastSensorTimeNs == 0L) 0.02 else (event.timestamp - lastSensorTimeNs) / 1e9
                     lastSensorTimeNs = event.timestamp
-                    headingDeg = (headingDeg + Math.toDegrees((gz - gyroBiasZ) * dt) + 360.0) % 360.0
+                    val gyroDelta = Math.toDegrees((gz - gyroBiasZ) * dt)
+                    // Blend gyro with visual yaw correction
+                    headingDeg = (headingDeg + gyroDelta + visualYawRate * dt + 360.0) % 360.0
                 }
             }
             Sensor.TYPE_LINEAR_ACCELERATION -> {
                 if (imuOnlyMode) {
                     val dt = 0.02
-                    // Forward axis of phone is -Z or +Y depending on mount; use phone Y as forward
-                    // After rotation into world, project onto heading vector
                     if (hasRotation) {
                         val ax = event.values[0].toDouble()
                         val ay = event.values[1].toDouble()
                         val az = event.values[2].toDouble()
-                        // World frame forward vector from heading
                         val hRad = Math.toRadians(headingDeg)
                         val fwdX = sin(hRad)
                         val fwdY = cos(hRad)
-                        // Rotate phone accel into world (approx using rotation matrix rows)
                         val wx = rotationMatrix[0] * ax + rotationMatrix[1] * ay + rotationMatrix[2] * az
                         val wy = rotationMatrix[3] * ax + rotationMatrix[4] * ay + rotationMatrix[5] * az
                         val aFwd = wx * fwdX + wy * fwdY
                         speedMps += aFwd * dt
                         if (speedMps < 0) speedMps = 0.0
-                        // ZUPT
+
                         if (abs(aFwd) < 0.15 && abs(speedMps) < 0.3) {
                             stillFrames++
                             if (stillFrames > 25) speedMps = 0.0
                         } else {
                             stillFrames = 0
                         }
-                        val ds = speedMps * dt
+
+                        // Blend IMU speed with visual speed when valid
+                        val effSpeed = if (visualValidFrames > 3) 0.7 * speedMps + 0.3 * visualSpeedMps else speedMps
+                        val ds = effSpeed * dt
                         val dNorth = ds * cos(hRad)
                         val dEast = ds * sin(hRad)
                         northMeters += dNorth
                         eastMeters += dEast
                         distanceMeters += ds
-                        // Convert back to lat/lon for map marker
+
                         val lat = anchorLat + northMeters / 111320.0
                         val lon = anchorLon + eastMeters / (111320.0 * cos(Math.toRadians(anchorLat)))
                         val point = GeoPoint(lat, lon)
                         marker?.position = point
-                        if (speedMps * 3.6 > 5.0) map.setMapOrientation(-headingDeg.toFloat())
+                        if (effSpeed * 3.6 > 5.0) map.setMapOrientation(-headingDeg.toFloat())
                         map.controller.setCenter(point)
                         map.invalidate()
+
                         statusView.text = String.format(
                             Locale.US,
-                            "IMU LAT: %.6f LON: %.6f\nSPD: %.1f km/h HDG: %.1f°\nDIST: %.0f m",
-                            lat, lon, speedMps * 3.6, headingDeg, distanceMeters
+                            "IMU+V LAT: %.6f LON: %.6f\nSPD: %.1f km/h HDG: %.1f°\nVIS SPD: %.1f  VIS YAW: %.2f\nDIST: %.0f m",
+                            lat, lon, effSpeed * 3.6, headingDeg, visualSpeedMps * 3.6, visualYawRate, distanceMeters
                         )
                     }
                 }
@@ -318,6 +336,175 @@ class MainActivity : Activity(), SensorEventListener {
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
+    // ---------------- Camera + Optical Flow ----------------
+    private fun startCamera() {
+        val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        try {
+            val camId = manager.cameraIdList.firstOrNull { id ->
+                val chars = manager.getCameraCharacteristics(id)
+                chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+            } ?: manager.cameraIdList.firstOrNull() ?: return
+
+            val chars = manager.getCameraCharacteristics(camId)
+            val focalLenMm = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 4.0f
+            val sensorSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            val sensorW = sensorSize?.width ?: 6.0f
+            camW = 160
+            camH = 120
+            focalPx = (focalLenMm / sensorW) * camW
+
+            imageReader = ImageReader.newInstance(camW, camH, ImageFormat.YUV_420_888, 2)
+            cameraThread = HandlerThread("CamThread").also { it.start() }
+            cameraHandler = Handler(cameraThread!!.looper)
+
+            imageReader?.setOnImageAvailableListener(
+                ImageReader.OnImageAvailableListener { reader ->
+                    val image = reader.acquireLatestImage() ?: return@OnImageAvailableListener
+                    try {
+                        processFrame(image)
+                    } finally {
+                        image.close()
+                    }
+                },
+                cameraHandler
+            )
+
+            manager.openCamera(camId, object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    cameraDevice = camera
+                    val previewSurface = imageReader?.surface ?: return
+                    val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                        addTarget(previewSurface)
+                    }.build()
+                    camera.createCaptureSession(
+                        listOf(previewSurface),
+                        object : CameraCaptureSession.StateCallback() {
+                            override fun onConfigured(session: CameraCaptureSession) {
+                                captureSession = session
+                                session.setRepeatingRequest(request, null, cameraHandler)
+                            }
+                            override fun onConfigureFailed(session: CameraCaptureSession) {}
+                        },
+                        cameraHandler
+                    )
+                }
+                override fun onDisconnected(camera: CameraDevice) { camera.close() }
+                override fun onError(camera: CameraDevice, error: Int) { camera.close() }
+            }, cameraHandler)
+        } catch (e: Exception) {}
+    }
+
+    private fun processFrame(image: Image) {
+        val plane = image.planes[0]
+        val buffer: ByteBuffer = plane.buffer
+        val width = image.width
+        val height = image.height
+        val rowStride = plane.rowStride
+
+        // Downsample to 32x24 luminance grid
+        val gw = 32
+        val gh = 24
+        val cur = IntArray(gw * gh)
+        val sx = width.toFloat() / gw
+        val sy = height.toFloat() / gh
+        var sum = 0L
+        var sumSq = 0L
+        for (gy in 0 until gh) {
+            for (gx in 0 until gw) {
+                val px = (gx * sx).toInt().coerceIn(0, width - 1)
+                val py = (gy * sy).toInt().coerceIn(0, height - 1)
+                val idx = py * rowStride + px
+                val v = if (idx < buffer.limit()) buffer.get(idx).toInt() and 0xFF else 0
+                cur[gy * gw + gx] = v
+                sum += v
+                sumSq += v * v
+            }
+        }
+
+        val n = gw * gh
+        val mean = sum.toDouble() / n
+        val variance = sumSq.toDouble() / n - mean * mean
+        val contrast = sqrt(variance)
+
+        val prev = prevFrame
+        prevFrame = cur
+        val nowMs = System.currentTimeMillis()
+        val dt = if (lastFrameTimeMs == 0L) 0.033 else (nowMs - lastFrameTimeMs) / 1000.0
+        lastFrameTimeMs = nowMs
+
+        if (prev == null || contrast < 12.0 || !imuOnlyMode) {
+            visualValidFrames = 0
+            return
+        }
+
+        // Block matching on central region to find dx, dy and radial expansion
+        var totalDx = 0.0
+        var totalDy = 0.0
+        var totalExpansion = 0.0
+        var blocks = 0
+        val blockSize = 4
+        val search = 3
+        val cx = gw / 2.0
+        val cy = gh / 2.0
+
+        for (by in 4 until gh - 4 step blockSize) {
+            for (bx in 4 until gw - 4 step blockSize) {
+                var bestDiff = Int.MAX_VALUE
+                var bestDx = 0
+                var bestDy = 0
+                for (dy in -search..search) {
+                    for (dx in -search..search) {
+                        var diff = 0
+                        for (iy in 0 until blockSize) {
+                            for (ix in 0 until blockSize) {
+                                val px = bx + ix
+                                val py = by + iy
+                                val qx = (px + dx).coerceIn(0, gw - 1)
+                                val qy = (py + dy).coerceIn(0, gh - 1)
+                                diff += abs(cur[py * gw + px] - prev[qy * gw + qx])
+                            }
+                        }
+                        if (diff < bestDiff) {
+                            bestDiff = diff
+                            bestDx = dx
+                            bestDy = dy
+                        }
+                    }
+                }
+                if (bestDiff < blockSize * blockSize * 25) {
+                    val bxCenter = bx + blockSize / 2.0
+                    val byCenter = by + blockSize / 2.0
+                    val rx = bxCenter - cx
+                    val ry = byCenter - cy
+                    val r = hypot(rx, ry) + 1e-3
+                    // Radial component of flow
+                    val radialFlow = (bestDx * rx + bestDy * ry) / r
+                    totalExpansion += radialFlow / r
+                    totalDx += bestDx
+                    totalDy += bestDy
+                    blocks++
+                }
+            }
+        }
+
+        if (blocks < 10) {
+            visualValidFrames = 0
+            return
+        }
+
+        val avgDx = totalDx / blocks
+        val avgDy = totalDy / blocks
+        val avgExpansion = totalExpansion / blocks
+
+        // Horizontal flow → yaw rate (deg/s); positive dx means scene moves right = yaw left
+        visualYawRate = -(avgDx / focalPx) * (180.0 / PI) / dt
+        // Expansion → forward speed: v ≈ expansion * camHeight * focalPx / (gw * dt)
+        val vVis = avgExpansion * camHeightM * focalPx / dt
+        visualSpeedMps = vVis.coerceIn(-2.0, 40.0)
+        visualValidFrames++
+    }
+
+    // ---------------- GPS ----------------
     private fun startLocationUpdates() {
         val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000L)
             .setMinUpdateIntervalMillis(500L)
@@ -338,5 +525,9 @@ class MainActivity : Activity(), SensorEventListener {
         super.onDestroy()
         fusedClient.removeLocationUpdates(locationCallback)
         sensorManager.unregisterListener(this)
+        captureSession?.close()
+        cameraDevice?.close()
+        imageReader?.close()
+        cameraThread?.quitSafely()
     }
 }
