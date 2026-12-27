@@ -31,5 +31,5 @@ android {
 
 dependencies {
     implementation("com.google.android.gms:play-services-location:21.0.1")
-    implementation("org.maplibre.gl:android-sdk:11.8.8")
+    implementation("org.maplibre.gl:android-sdk:11.7.0")
 }
