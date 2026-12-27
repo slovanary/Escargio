@@ -25,7 +25,6 @@ import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.RandomAccessFile
 import java.net.InetAddress
@@ -179,8 +178,8 @@ class MainActivity : Activity(), SensorEventListener {
             return
         }
 
-        val port = startTileServer(destFile)
-        diagView.text = "PMTiles OK (${pmtiles?.minZoom}..${pmtiles?.maxZoom})\nHTTP: 127.0.0.1:$port"
+        val port = startTileServer()
+        diagView.text = "PMTiles OK (${pmtiles?.minZoom}..${pmtiles?.maxZoom}, ${pmtiles?.entries?.size} entries)\nHTTP: 127.0.0.1:$port"
 
         val styleJson = """
         {
@@ -214,7 +213,7 @@ class MainActivity : Activity(), SensorEventListener {
         }
     }
 
-    private fun startTileServer(file: File): Int {
+    private fun startTileServer(): Int {
         val socket = ServerSocket(0, 0, InetAddress.getByName("127.0.0.1"))
         serverSocket = socket
         val port = socket.localPort
@@ -237,14 +236,14 @@ class MainActivity : Activity(), SensorEventListener {
                                 val out = sock.getOutputStream()
                                 when {
                                     path.startsWith("/tilejson.json") -> {
-                                        val minZoom = pmtiles?.minZoom ?: 0
-                                        val maxZoom = pmtiles?.maxZoom ?: 14
+                                        val minZ = pmtiles?.minZoom ?: 0
+                                        val maxZ = pmtiles?.maxZoom ?: 14
                                         val body = """
                                         {
                                           "tilejson": "2.2.0",
                                           "tiles": ["http://127.0.0.1:$port/{z}/{x}/{y}.pbf"],
-                                          "minzoom": $minZoom,
-                                          "maxzoom": $maxZoom,
+                                          "minzoom": $minZ,
+                                          "maxzoom": $maxZ,
                                           "scheme": "xyz"
                                         }
                                         """.trimIndent().toByteArray()
@@ -258,27 +257,26 @@ class MainActivity : Activity(), SensorEventListener {
                                     }
                                     path.endsWith(".pbf") -> {
                                         val parts = path.trim('/').split("/")
-                                        if (parts.size >= 3) {
-                                            val z = parts[parts.size - 3].toIntOrNull()
-                                            val x = parts[parts.size - 2].toIntOrNull()
-                                            val y = parts[parts.size - 1].removeSuffix(".pbf").toIntOrNull()
-                                            if (z != null && x != null && y != null) {
-                                                val tile = pmtiles?.getTile(z, x, y)
-                                                if (tile != null) {
-                                                    val header = "HTTP/1.1 200 OK\r\n" +
-                                                        "Content-Type: application/x-protobuf\r\n" +
-                                                        "Content-Encoding: gzip\r\n" +
-                                                        "Access-Control-Allow-Origin: *\r\n" +
-                                                        "Content-Length: ${tile.size}\r\n" +
-                                                        "Connection: close\r\n\r\n"
-                                                    out.write(header.toByteArray())
-                                                    out.write(tile)
-                                                } else {
-                                                    val header = "HTTP/1.1 204 No Content\r\n" +
-                                                        "Access-Control-Allow-Origin: *\r\n" +
-                                                        "Connection: close\r\n\r\n"
-                                                    out.write(header.toByteArray())
-                                                }
+                                        val z = parts.getOrNull(parts.size - 3)?.toIntOrNull()
+                                        val x = parts.getOrNull(parts.size - 2)?.toIntOrNull()
+                                        val y = parts.getOrNull(parts.size - 1)?.removeSuffix(".pbf")?.toIntOrNull()
+                                        if (z != null && x != null && y != null) {
+                                            val tile = pmtiles?.getTile(z, x, y)
+                                            if (tile != null) {
+                                                val isGzip = tile.size >= 2 && (tile[0].toInt() and 0xFF) == 0x1F && (tile[1].toInt() and 0xFF) == 0x8B
+                                                val header = "HTTP/1.1 200 OK\r\n" +
+                                                    "Content-Type: application/x-protobuf\r\n" +
+                                                    (if (isGzip) "Content-Encoding: gzip\r\n" else "") +
+                                                    "Access-Control-Allow-Origin: *\r\n" +
+                                                    "Content-Length: ${tile.size}\r\n" +
+                                                    "Connection: close\r\n\r\n"
+                                                out.write(header.toByteArray())
+                                                out.write(tile)
+                                            } else {
+                                                val header = "HTTP/1.1 204 No Content\r\n" +
+                                                    "Access-Control-Allow-Origin: *\r\n" +
+                                                    "Connection: close\r\n\r\n"
+                                                out.write(header.toByteArray())
                                             }
                                         }
                                     }
@@ -297,18 +295,13 @@ class MainActivity : Activity(), SensorEventListener {
         return port
     }
 
-    // ---------------- PMTiles v3 Reader ----------------
     class PMTilesReader(file: File) {
         val minZoom: Int
         val maxZoom: Int
+        val entries: List<DirEntry>
 
         private val raf = RandomAccessFile(file, "r")
-        private val rootDirOffset: Long
-        private val rootDirLength: Int
-        private val leafDirOffset: Long
-        private val leafDirLength: Int
         private val tileDataOffset: Long
-        private val entries: List<DirEntry>
 
         data class DirEntry(val tileId: Long, val offset: Long, val length: Int)
 
@@ -317,14 +310,14 @@ class MainActivity : Activity(), SensorEventListener {
             raf.seek(0)
             raf.readFully(header)
             require(String(header, 0, 7) == "PMTiles") { "Invalid PMTiles magic" }
-            require(header[7].toInt() == 3) { "Unsupported PMTiles version: ${header[7]}" }
+            require(header[7].toInt() == 3) { "Unsupported version ${header[7]}" }
 
             val bb = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
             bb.position(8)
-            rootDirOffset = bb.long
-            rootDirLength = bb.int
-            leafDirOffset = bb.long
-            leafDirLength = bb.int
+            val rootDirOffset = bb.long
+            val rootDirLength = bb.int
+            bb.long
+            bb.int
             tileDataOffset = bb.long
             bb.position(100)
             minZoom = bb.get().toInt() and 0xFF
@@ -334,9 +327,13 @@ class MainActivity : Activity(), SensorEventListener {
         }
 
         private fun readDirectory(offset: Long, length: Int): List<DirEntry> {
-            val buf = ByteArray(length)
+            val raw = ByteArray(length)
             raf.seek(offset)
-            raf.readFully(buf)
+            raf.readFully(raw)
+            val buf = if (raw.size >= 2 && (raw[0].toInt() and 0xFF) == 0x1F && (raw[1].toInt() and 0xFF) == 0x8B) {
+                GZIPInputStream(raw.inputStream()).readBytes()
+            } else raw
+
             var pos = 0
             val count = readVarint(buf, pos).also { pos = it.second }.first.toInt()
             val out = ArrayList<DirEntry>(count)
@@ -364,7 +361,7 @@ class MainActivity : Activity(), SensorEventListener {
             while (true) {
                 val b = buf[pos++].toInt() and 0xFF
                 result = result or ((b and 0x7F).toLong() shl shift)
-                if (b and 0x80 == 0) break
+                if ((b and 0x80) == 0) break
                 shift += 7
             }
             return result to pos
@@ -384,21 +381,19 @@ class MainActivity : Activity(), SensorEventListener {
         private fun zxyToTileId(z: Int, x: Int, y: Int): Long {
             if (z == 0) return 0L
             val base = ((1L shl (2 * z)) - 1) / 3
-            val n = 1L shl z
+            val n = 1 shl z
             var d = 0L
-            var rx: Int
-            var ry: Int
             var tx = x
             var ty = y
             var s = n shr 1
             while (s > 0) {
-                rx = if ((tx and s.toInt()) != 0) 1 else 0
-                ry = if ((ty and s.toInt()) != 0) 1 else 0
+                val rx = if ((tx and s) != 0) 1 else 0
+                val ry = if ((ty and s) != 0) 1 else 0
                 d += s.toLong() * s.toLong() * ((3 * rx) xor ry)
                 if (ry == 0) {
                     if (rx == 1) {
-                        tx = (n - 1 - tx).toInt()
-                        ty = (n - 1 - ty).toInt()
+                        tx = n - 1 - tx
+                        ty = n - 1 - ty
                     }
                     val tmp = tx
                     tx = ty
