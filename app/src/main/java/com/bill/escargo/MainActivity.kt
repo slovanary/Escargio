@@ -11,6 +11,7 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Bundle
+import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.widget.FrameLayout
@@ -37,6 +38,7 @@ import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.Locale
+import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 import kotlin.math.*
 
@@ -54,6 +56,8 @@ class MainActivity : Activity(), SensorEventListener {
 
     private val fusedClient by lazy { LocationServices.getFusedLocationProviderClient(this) }
     private val sensorManager by lazy { getSystemService(Context.SENSOR_SERVICE) as SensorManager }
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val dbExecutor = Executors.newSingleThreadExecutor()
 
     private var headingDeg = 0.0
     private var speedMps = 0.0
@@ -74,6 +78,7 @@ class MainActivity : Activity(), SensorEventListener {
     private var tts: TextToSpeech? = null
     private var lastSpokenCross: String? = null
     private var lastSpokenTimeMs = 0L
+    private var lastQueryTimeMs = 0L
 
     private lateinit var locationCallback: LocationCallback
 
@@ -103,7 +108,7 @@ class MainActivity : Activity(), SensorEventListener {
                 eastMeters = 0.0
 
                 updateUserArrow(point.latitude, point.longitude, headingDeg)
-                checkCrossStreets(point.latitude, point.longitude, gpsBearing.toDouble())
+                scheduleCrossStreetCheck(point.latitude, point.longitude, gpsBearing.toDouble())
 
                 val map = mapLibreMap
                 if (map != null) {
@@ -192,76 +197,86 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     private fun openRoadsDb() {
-        try {
-            val dbFile = File("/storage/emulated/0/osmdroid/roads.db")
-            if (dbFile.exists()) {
-                roadsDb = SQLiteDatabase.openDatabase(
-                    dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY
-                )
-                diagView.text = "ROADS DB: ${dbFile.length()} B"
-            } else {
-                diagView.text = "roads.db missing"
+        dbExecutor.execute {
+            try {
+                val dbFile = File("/storage/emulated/0/osmdroid/roads.db")
+                if (dbFile.exists()) {
+                    roadsDb = SQLiteDatabase.openDatabase(
+                        dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY
+                    )
+                    mainHandler.post { diagView.text = "ROADS DB: ${dbFile.length()} B" }
+                } else {
+                    mainHandler.post { diagView.text = "roads.db missing" }
+                }
+            } catch (e: Exception) {
+                mainHandler.post { diagView.text = "roads.db open error: ${e.message}" }
             }
-        } catch (e: Exception) {
-            diagView.text = "roads.db open error: ${e.message}"
         }
     }
 
-    private fun checkCrossStreets(lat: Double, lon: Double, bearing: Double) {
-        val db = roadsDb ?: return
+    private fun scheduleCrossStreetCheck(lat: Double, lon: Double, bearing: Double) {
         val now = System.currentTimeMillis()
-        if (now - lastSpokenTimeMs < 4000) return
+        if (now - lastQueryTimeMs < 1500) return
+        lastQueryTimeMs = now
 
-        try {
-            val cosLat = cos(Math.toRadians(lat))
-            val searchLat = 0.0012
-            val searchLon = 0.0012 / max(cosLat, 0.2)
-            val cursor = db.rawQuery(
-                "SELECT name, lat1, lon1, lat2, lon2 FROM roads " +
-                    "WHERE maxlat >= ? AND minlat <= ? AND maxlon >= ? AND minlon <= ? AND name IS NOT NULL",
-                arrayOf(
-                    (lat - searchLat).toString(),
-                    (lat + searchLat).toString(),
-                    (lon - searchLon).toString(),
-                    (lon + searchLon).toString()
+        dbExecutor.execute {
+            val db = roadsDb ?: return@execute
+            try {
+                val cosLat = cos(Math.toRadians(lat))
+                val searchLat = 0.0012
+                val searchLon = 0.0012 / max(cosLat, 0.2)
+                val cursor = db.rawQuery(
+                    "SELECT name, lat1, lon1, lat2, lon2 FROM roads " +
+                        "WHERE maxlat >= ? AND minlat <= ? AND maxlon >= ? AND minlon <= ? AND name IS NOT NULL",
+                    arrayOf(
+                        (lat - searchLat).toString(),
+                        (lat + searchLat).toString(),
+                        (lon - searchLon).toString(),
+                        (lon + searchLon).toString()
+                    )
                 )
-            )
 
-            var bestName: String? = null
-            var bestDist = Double.MAX_VALUE
-            val hRad = Math.toRadians(bearing)
+                var bestName: String? = null
+                var bestDist = Double.MAX_VALUE
+                val hRad = Math.toRadians(bearing)
 
-            cursor.use { c ->
-                while (c.moveToNext()) {
-                    val name = c.getString(0)
-                    val lat1 = c.getDouble(1)
-                    val lon1 = c.getDouble(2)
-                    val lat2 = c.getDouble(3)
-                    val lon2 = c.getDouble(4)
+                cursor.use { c ->
+                    while (c.moveToNext()) {
+                        val name = c.getString(0)
+                        val lat1 = c.getDouble(1)
+                        val lon1 = c.getDouble(2)
+                        val lat2 = c.getDouble(3)
+                        val lon2 = c.getDouble(4)
 
-                    val midLat = (lat1 + lat2) / 2.0
-                    val midLon = (lon1 + lon2) / 2.0
-                    val dN = (midLat - lat) * 111320.0
-                    val dE = (midLon - lon) * 111320.0 * cosLat
-                    val dist = hypot(dN, dE)
-                    if (dist > 150.0) continue
+                        val midLat = (lat1 + lat2) / 2.0
+                        val midLon = (lon1 + lon2) / 2.0
+                        val dN = (midLat - lat) * 111320.0
+                        val dE = (midLon - lon) * 111320.0 * cosLat
+                        val dist = hypot(dN, dE)
+                        if (dist > 150.0) continue
 
-                    val angle = atan2(dE, dN)
-                    val diff = abs(((angle - hRad + PI) % (2 * PI)) - PI)
-                    if (diff < 1.0 && dist < bestDist) {
-                        bestDist = dist
-                        bestName = name
+                        val angle = atan2(dE, dN)
+                        val diff = abs(((angle - hRad + PI) % (2 * PI)) - PI)
+                        if (diff < 1.0 && dist < bestDist) {
+                            bestDist = dist
+                            bestName = name
+                        }
                     }
                 }
-            }
 
-            if (bestName != null && bestName != lastSpokenCross) {
-                lastSpokenCross = bestName
-                lastSpokenTimeMs = now
-                crossStreetView.text = "CROSS STREET: $bestName (${bestDist.toInt()} m)"
-                tts?.speak("Approaching $bestName", TextToSpeech.QUEUE_FLUSH, null, "cross")
-            }
-        } catch (_: Exception) {}
+                if (bestName != null) {
+                    val speakNow = bestName != lastSpokenCross && System.currentTimeMillis() - lastSpokenTimeMs > 4000
+                    mainHandler.post {
+                        crossStreetView.text = "CROSS STREET: $bestName (${bestDist.toInt()} m)"
+                        if (speakNow) {
+                            lastSpokenCross = bestName
+                            lastSpokenTimeMs = System.currentTimeMillis()
+                            tts?.speak("Approaching $bestName", TextToSpeech.QUEUE_FLUSH, null, "cross")
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
     }
 
     private fun setupMap() {
@@ -482,7 +497,7 @@ class MainActivity : Activity(), SensorEventListener {
                     val lat = anchorLat + northMeters / 111320.0
                     val lon = anchorLon + eastMeters / (111320.0 * cos(Math.toRadians(anchorLat)))
                     updateUserArrow(lat, lon, headingDeg)
-                    checkCrossStreets(lat, lon, headingDeg)
+                    scheduleCrossStreetCheck(lat, lon, headingDeg)
 
                     val map = mapLibreMap
                     if (map != null) {
@@ -532,6 +547,7 @@ class MainActivity : Activity(), SensorEventListener {
         try { roadsDb?.close() } catch (_: Exception) {}
         try { tts?.shutdown() } catch (_: Exception) {}
         try { glyphServer?.close() } catch (_: Exception) {}
+        dbExecutor.shutdownNow()
     }
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
