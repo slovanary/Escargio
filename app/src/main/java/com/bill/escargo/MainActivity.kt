@@ -84,7 +84,7 @@ class MainActivity : Activity(), SensorEventListener {
                 northMeters = 0.0
                 eastMeters = 0.0
 
-                updateUserDot(point.latitude, point.longitude, gpsBearing)
+                updateUserArrow(point.latitude, point.longitude, headingDeg)
 
                 val map = mapLibreMap
                 if (map != null) {
@@ -172,7 +172,6 @@ class MainActivity : Activity(), SensorEventListener {
         val styleJson = """
         {
           "version": 8,
-          "glyphs": "file:///android_asset/fonts/{fontstack}/{range}.pbf",
           "sources": {
             "openmaptiles": {
               "type": "vector",
@@ -183,44 +182,7 @@ class MainActivity : Activity(), SensorEventListener {
             { "id": "background", "type": "background", "paint": { "background-color": "#f8f4f0" } },
             { "id": "water", "type": "fill", "source": "openmaptiles", "source-layer": "water", "paint": { "fill-color": "#a0c8f0" } },
             { "id": "building", "type": "fill", "source": "openmaptiles", "source-layer": "building", "paint": { "fill-color": "#e6e2dd" } },
-            { "id": "transportation", "type": "line", "source": "openmaptiles", "source-layer": "transportation", "paint": { "line-color": "#ffffff", "line-width": 3 } },
-            {
-              "id": "transportation_name",
-              "type": "symbol",
-              "source": "openmaptiles",
-              "source-layer": "transportation_name",
-              "layout": {
-                "text-field": "{name}",
-                "text-font": ["Noto Sans Regular"],
-                "text-size": 12,
-                "symbol-placement": "line"
-              },
-              "paint": { "text-color": "#333333", "text-halo-color": "#ffffff", "text-halo-width": 1 }
-            },
-            {
-              "id": "place",
-              "type": "symbol",
-              "source": "openmaptiles",
-              "source-layer": "place",
-              "layout": {
-                "text-field": "{name}",
-                "text-font": ["Noto Sans Regular"],
-                "text-size": 14
-              },
-              "paint": { "text-color": "#222222", "text-halo-color": "#ffffff", "text-halo-width": 1 }
-            },
-            {
-              "id": "poi",
-              "type": "symbol",
-              "source": "openmaptiles",
-              "source-layer": "poi",
-              "layout": {
-                "text-field": "{name}",
-                "text-font": ["Noto Sans Regular"],
-                "text-size": 11
-              },
-              "paint": { "text-color": "#666666" }
-            }
+            { "id": "transportation", "type": "line", "source": "openmaptiles", "source-layer": "transportation", "paint": { "line-color": "#ffffff", "line-width": 3 } }
           ]
         }
         """.trimIndent()
@@ -230,7 +192,7 @@ class MainActivity : Activity(), SensorEventListener {
             val styleBuilder: Style.Builder = Style.Builder().fromJson(styleJson)
             map.setStyle(styleBuilder, object : Style.OnStyleLoaded {
                 override fun onStyleLoaded(style: Style) {
-                    addUserDotLayer(style)
+                    addUserArrow(style)
                     map.cameraPosition = CameraPosition.Builder()
                         .target(LatLng(42.86, -71.49))
                         .zoom(14.0)
@@ -240,27 +202,58 @@ class MainActivity : Activity(), SensorEventListener {
         }
     }
 
-    private fun addUserDotLayer(style: Style) {
+    private fun addUserArrow(style: Style) {
         try {
-            val empty = FeatureCollection.fromFeatures(emptyArray())
-            val source = GeoJsonSource("user-location", empty)
+            val source = GeoJsonSource("user-location", FeatureCollection.fromFeatures(emptyArray()))
             style.addSource(source)
             locationSource = source
 
-            val circle = CircleLayer("user-dot", "user-location").withProperties(
-                PropertyFactory.circleRadius(7f),
-                PropertyFactory.circleColor(Color.parseColor("#1E78FF")),
-                PropertyFactory.circleStrokeWidth(2f),
-                PropertyFactory.circleStrokeColor(Color.WHITE)
+            // White halo circle
+            style.addLayer(
+                CircleLayer("user-dot-halo", "user-location").withProperties(
+                    PropertyFactory.circleRadius(11f),
+                    PropertyFactory.circleColor(Color.argb(90, 30, 120, 255))
+                )
             )
-            style.addLayer(circle)
+            // Solid blue dot
+            style.addLayer(
+                CircleLayer("user-dot", "user-location").withProperties(
+                    PropertyFactory.circleRadius(7f),
+                    PropertyFactory.circleColor(Color.parseColor("#1E78FF")),
+                    PropertyFactory.circleStrokeWidth(2f),
+                    PropertyFactory.circleStrokeColor(Color.WHITE)
+                )
+            )
         } catch (_: Exception) {}
     }
 
-    private fun updateUserDot(lat: Double, lon: Double, bearing: Float) {
+    private fun updateUserArrow(lat: Double, lon: Double, bearingDeg: Double) {
         try {
-            val feature = Feature.fromGeometry(Point.fromLngLat(lon, lat))
-            feature.addStringProperty("bearing", bearing.toString())
+            // Build a small triangular arrow GeoJSON polygon pointing along the bearing
+            val dist = 0.00035 // ~35 meters ahead in degrees
+            val rad = Math.toRadians(bearingDeg)
+            val tipLat = lat + cos(rad) * dist
+            val tipLon = lon + sin(rad) * dist
+            val leftBearing = Math.toRadians(bearingDeg + 150.0)
+            val rightBearing = Math.toRadians(bearingDeg - 150.0)
+            val baseDist = dist * 0.6
+            val leftLat = lat + cos(leftBearing) * baseDist
+            val leftLon = lon + sin(leftBearing) * baseDist
+            val rightLat = lat + cos(rightBearing) * baseDist
+            val rightLon = lon + sin(rightBearing) * baseDist
+
+            val arrow = org.maplibre.geojson.Polygon.fromLngLats(
+                listOf(
+                    listOf(
+                        Point.fromLngLat(lon, lat),
+                        Point.fromLngLat(leftLon, leftLat),
+                        Point.fromLngLat(tipLon, tipLat),
+                        Point.fromLngLat(rightLon, rightLat),
+                        Point.fromLngLat(lon, lat)
+                    )
+                )
+            )
+            val feature = Feature.fromGeometry(arrow)
             locationSource?.setGeoJson(feature)
         } catch (_: Exception) {}
     }
@@ -308,7 +301,7 @@ class MainActivity : Activity(), SensorEventListener {
                     val lat = anchorLat + northMeters / 111320.0
                     val lon = anchorLon + eastMeters / (111320.0 * cos(Math.toRadians(anchorLat)))
 
-                    updateUserDot(lat, lon, headingDeg.toFloat())
+                    updateUserArrow(lat, lon, headingDeg)
 
                     val map = mapLibreMap
                     if (map != null) {
