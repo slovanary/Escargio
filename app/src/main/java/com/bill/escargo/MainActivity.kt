@@ -22,6 +22,10 @@ import com.google.android.gms.location.Priority
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.geometry.LatLng
+import org.maplibre.android.location.LocationComponentActivationOptions
+import org.maplibre.android.location.LocationComponentOptions
+import org.maplibre.android.location.modes.CameraMode
+import org.maplibre.android.location.modes.RenderMode
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
@@ -84,6 +88,21 @@ class MainActivity : Activity(), SensorEventListener {
                         firstFix = false
                     }
                     map.cameraPosition = builder.build()
+
+                    // Update built-in blue location dot if enabled
+                    try {
+                        val lc = map.locationComponent
+                        lc.forceLocationUpdate(
+                            android.location.Location("fused").apply {
+                                latitude = loc.latitude
+                                longitude = loc.longitude
+                                bearing = gpsBearing
+                                accuracy = loc.accuracy
+                                speed = loc.speed
+                                time = System.currentTimeMillis()
+                            }
+                        )
+                    } catch (_: Exception) {}
                 }
 
                 statusView.text = String.format(
@@ -181,9 +200,29 @@ class MainActivity : Activity(), SensorEventListener {
                         .target(LatLng(42.86, -71.49))
                         .zoom(14.0)
                         .build()
+                    enableLocationDot(map, style)
                 }
             })
         }
+    }
+
+    private fun enableLocationDot(map: MapLibreMap, style: Style) {
+        try {
+            val opts = LocationComponentOptions.builder(this)
+                .pulseEnabled(true)
+                .bearingTintColor(Color.WHITE)
+                .accuracyColor(Color.argb(60, 30, 120, 255))
+                .build()
+            val activationOptions = LocationComponentActivationOptions.builder(this, style)
+                .locationComponentOptions(opts)
+                .useDefaultLocationEngine(false)
+                .build()
+            val lc = map.locationComponent
+            lc.activateLocationComponent(activationOptions)
+            lc.isLocationComponentEnabled = true
+            lc.cameraMode = CameraMode.NONE
+            lc.renderMode = RenderMode.COMPASS
+        } catch (_: Exception) {}
     }
 
     private fun startImu() {
