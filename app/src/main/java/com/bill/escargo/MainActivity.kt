@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
+import android.database.sqlite.SQLiteDatabase
 import android.graphics.Color
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -11,6 +12,7 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Bundle
 import android.os.Looper
+import android.speech.tts.TextToSpeech
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -32,10 +34,7 @@ import org.maplibre.geojson.Feature
 import org.maplibre.geojson.FeatureCollection
 import org.maplibre.geojson.Point
 import java.io.File
-import java.net.InetAddress
-import java.net.ServerSocket
 import java.util.Locale
-import kotlin.concurrent.thread
 import kotlin.math.*
 
 class MainActivity : Activity(), SensorEventListener {
@@ -43,11 +42,11 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var mapView: MapView
     private lateinit var statusView: TextView
     private lateinit var diagView: TextView
+    private lateinit var crossStreetView: TextView
     private var mapLibreMap: MapLibreMap? = null
     private var locationSource: GeoJsonSource? = null
     private var firstFix = true
     private var headingUpMode = true
-    private var glyphServer: ServerSocket? = null
 
     private val fusedClient by lazy { LocationServices.getFusedLocationProviderClient(this) }
     private val sensorManager by lazy { getSystemService(Context.SENSOR_SERVICE) as SensorManager }
@@ -67,11 +66,22 @@ class MainActivity : Activity(), SensorEventListener {
     private var imuOnlyMode = false
     private var stableFixCount = 0
 
+    private var roadsDb: SQLiteDatabase? = null
+    private var tts: TextToSpeech? = null
+    private var lastSpokenCross: String? = null
+    private var lastSpokenTimeMs = 0L
+
     private lateinit var locationCallback: LocationCallback
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         MapLibre.getInstance(this)
+
+        tts = TextToSpeech(this) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                tts?.language = Locale.US
+            }
+        }
 
         locationCallback = object : LocationCallback() {
             override fun onLocationResult(result: LocationResult) {
@@ -89,6 +99,7 @@ class MainActivity : Activity(), SensorEventListener {
                 eastMeters = 0.0
 
                 updateUserArrow(point.latitude, point.longitude, headingDeg)
+                checkCrossStreets(point.latitude, point.longitude, gpsBearing.toDouble())
 
                 val map = mapLibreMap
                 if (map != null) {
@@ -138,6 +149,14 @@ class MainActivity : Activity(), SensorEventListener {
         }
         overlay.addView(statusView)
 
+        crossStreetView = TextView(this).apply {
+            text = "CROSS STREET: --"
+            textSize = 13f
+            setTextColor(Color.GREEN)
+            setPadding(16, 4, 16, 4)
+        }
+        overlay.addView(crossStreetView)
+
         diagView = TextView(this).apply {
             text = "MBTiles: checking..."
             textSize = 10f
@@ -164,19 +183,90 @@ class MainActivity : Activity(), SensorEventListener {
     private fun startAll() {
         startLocationUpdates()
         startImu()
+        openRoadsDb()
         setupMap()
+    }
+
+    private fun openRoadsDb() {
+        try {
+            val dbFile = File("/storage/emulated/0/osmdroid/roads.db")
+            if (dbFile.exists()) {
+                roadsDb = SQLiteDatabase.openDatabase(
+                    dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY
+                )
+                diagView.text = "ROADS DB: ${dbFile.length()} B"
+            } else {
+                diagView.text = "roads.db missing"
+            }
+        } catch (e: Exception) {
+            diagView.text = "roads.db open error: ${e.message}"
+        }
+    }
+
+    private fun checkCrossStreets(lat: Double, lon: Double, bearing: Double) {
+        val db = roadsDb ?: return
+        val now = System.currentTimeMillis()
+        if (now - lastSpokenTimeMs < 4000) return
+
+        try {
+            val cosLat = cos(Math.toRadians(lat))
+            val searchLat = 0.0012
+            val searchLon = 0.0012 / max(cosLat, 0.2)
+            val cursor = db.rawQuery(
+                "SELECT name, lat1, lon1, lat2, lon2 FROM roads " +
+                    "WHERE maxlat >= ? AND minlat <= ? AND maxlon >= ? AND minlon <= ? AND name IS NOT NULL",
+                arrayOf(
+                    (lat - searchLat).toString(),
+                    (lat + searchLat).toString(),
+                    (lon - searchLon).toString(),
+                    (lon + searchLon).toString()
+                )
+            )
+
+            var bestName: String? = null
+            var bestDist = Double.MAX_VALUE
+            val hRad = Math.toRadians(bearing)
+
+            cursor.use { c ->
+                while (c.moveToNext()) {
+                    val name = c.getString(0)
+                    val lat1 = c.getDouble(1)
+                    val lon1 = c.getDouble(2)
+                    val lat2 = c.getDouble(3)
+                    val lon2 = c.getDouble(4)
+
+                    val midLat = (lat1 + lat2) / 2.0
+                    val midLon = (lon1 + lon2) / 2.0
+                    val dN = (midLat - lat) * 111320.0
+                    val dE = (midLon - lon) * 111320.0 * cosLat
+                    val dist = hypot(dN, dE)
+                    if (dist > 150.0) continue
+
+                    val angle = atan2(dE, dN)
+                    val diff = abs(((angle - hRad + PI) % (2 * PI)) - PI)
+                    if (diff < 1.0 && dist < bestDist) {
+                        bestDist = dist
+                        bestName = name
+                    }
+                }
+            }
+
+            if (bestName != null && bestName != lastSpokenCross) {
+                lastSpokenCross = bestName
+                lastSpokenTimeMs = now
+                crossStreetView.text = "CROSS STREET: $bestName (${bestDist.toInt()} m)"
+                tts?.speak("Approaching $bestName", TextToSpeech.QUEUE_FLUSH, null, "cross")
+            }
+        } catch (_: Exception) {}
     }
 
     private fun setupMap() {
         val mbtilesFile = File("/storage/emulated/0/osmdroid/new-hampshire.mbtiles")
-        diagView.text = "MBTiles exists: ${mbtilesFile.exists()} (${mbtilesFile.length()} B)\n${mbtilesFile.absolutePath}"
         if (!mbtilesFile.exists()) return
 
-        val port = startGlyphServer()
         val styleJson = """
         {
           "version": 8,
-          "glyphs": "http://127.0.0.1:$port/fonts/{fontstack}/{range}.pbf",
           "sources": {
             "openmaptiles": {
               "type": "vector",
@@ -187,44 +277,7 @@ class MainActivity : Activity(), SensorEventListener {
             { "id": "background", "type": "background", "paint": { "background-color": "#f8f4f0" } },
             { "id": "water", "type": "fill", "source": "openmaptiles", "source-layer": "water", "paint": { "fill-color": "#a0c8f0" } },
             { "id": "building", "type": "fill", "source": "openmaptiles", "source-layer": "building", "paint": { "fill-color": "#e6e2dd" } },
-            { "id": "transportation", "type": "line", "source": "openmaptiles", "source-layer": "transportation", "paint": { "line-color": "#ffffff", "line-width": 3 } },
-            {
-              "id": "transportation_name",
-              "type": "symbol",
-              "source": "openmaptiles",
-              "source-layer": "transportation_name",
-              "layout": {
-                "text-field": "{name}",
-                "text-font": ["NotoSansRegular"],
-                "text-size": 12,
-                "symbol-placement": "line"
-              },
-              "paint": { "text-color": "#333333", "text-halo-color": "#ffffff", "text-halo-width": 1 }
-            },
-            {
-              "id": "place",
-              "type": "symbol",
-              "source": "openmaptiles",
-              "source-layer": "place",
-              "layout": {
-                "text-field": "{name}",
-                "text-font": ["NotoSansRegular"],
-                "text-size": 14
-              },
-              "paint": { "text-color": "#222222", "text-halo-color": "#ffffff", "text-halo-width": 1 }
-            },
-            {
-              "id": "poi",
-              "type": "symbol",
-              "source": "openmaptiles",
-              "source-layer": "poi",
-              "layout": {
-                "text-field": "{name}",
-                "text-font": ["NotoSansRegular"],
-                "text-size": 11
-              },
-              "paint": { "text-color": "#666666" }
-            }
+            { "id": "transportation", "type": "line", "source": "openmaptiles", "source-layer": "transportation", "paint": { "line-color": "#ffffff", "line-width": 3 } }
           ]
         }
         """.trimIndent()
@@ -242,57 +295,6 @@ class MainActivity : Activity(), SensorEventListener {
                 }
             })
         }
-    }
-
-    private fun startGlyphServer(): Int {
-        val socket = ServerSocket(0, 0, InetAddress.getByName("127.0.0.1"))
-        glyphServer = socket
-        val port = socket.localPort
-        thread(start = true) {
-            try {
-                while (!socket.isClosed) {
-                    val client = socket.accept()
-                    thread(start = true) {
-                        try {
-                            client.use { sock ->
-                                val reader = sock.getInputStream().bufferedReader()
-                                val reqLine = reader.readLine() ?: return@use
-                                val path = reqLine.split(" ").getOrNull(1) ?: "/"
-                                while (true) {
-                                    val l = reader.readLine() ?: break
-                                    if (l.isEmpty()) break
-                                }
-                                val out = sock.getOutputStream()
-                                if (path.startsWith("/fonts/")) {
-                                    // /fonts/Noto%20Sans%20Regular/0-255.pbf
-                                    val rel = path.removePrefix("/fonts/")
-                                    val bytes = try {
-                                        assets.open("fonts/$rel").use { it.readBytes() }
-                                    } catch (e: Exception) {
-                                        null
-                                    }
-                                    if (bytes != null) {
-                                        val header = "HTTP/1.1 200 OK\r\n" +
-                                            "Content-Type: application/x-protobuf\r\n" +
-                                            "Access-Control-Allow-Origin: *\r\n" +
-                                            "Content-Length: ${bytes.size}\r\n" +
-                                            "Connection: close\r\n\r\n"
-                                        out.write(header.toByteArray())
-                                        out.write(bytes)
-                                    } else {
-                                        out.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".toByteArray())
-                                    }
-                                } else {
-                                    out.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".toByteArray())
-                                }
-                                out.flush()
-                            }
-                        } catch (_: Exception) {}
-                    }
-                }
-            } catch (_: Exception) {}
-        }
-        return port
     }
 
     private fun addUserArrow(style: Style) {
@@ -389,6 +391,7 @@ class MainActivity : Activity(), SensorEventListener {
                     val lat = anchorLat + northMeters / 111320.0
                     val lon = anchorLon + eastMeters / (111320.0 * cos(Math.toRadians(anchorLat)))
                     updateUserArrow(lat, lon, headingDeg)
+                    checkCrossStreets(lat, lon, headingDeg)
 
                     val map = mapLibreMap
                     if (map != null) {
@@ -435,7 +438,8 @@ class MainActivity : Activity(), SensorEventListener {
         fusedClient.removeLocationUpdates(locationCallback)
         sensorManager.unregisterListener(this)
         mapView.onDestroy()
-        try { glyphServer?.close() } catch (_: Exception) {}
+        try { roadsDb?.close() } catch (_: Exception) {}
+        try { tts?.shutdown() } catch (_: Exception) {}
     }
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
