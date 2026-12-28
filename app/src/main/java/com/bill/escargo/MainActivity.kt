@@ -172,6 +172,7 @@ class MainActivity : Activity(), SensorEventListener {
         val styleJson = """
         {
           "version": 8,
+          "glyphs": "file:///android_asset/fonts/{fontstack}/{range}.pbf",
           "sources": {
             "openmaptiles": {
               "type": "vector",
@@ -182,7 +183,44 @@ class MainActivity : Activity(), SensorEventListener {
             { "id": "background", "type": "background", "paint": { "background-color": "#f8f4f0" } },
             { "id": "water", "type": "fill", "source": "openmaptiles", "source-layer": "water", "paint": { "fill-color": "#a0c8f0" } },
             { "id": "building", "type": "fill", "source": "openmaptiles", "source-layer": "building", "paint": { "fill-color": "#e6e2dd" } },
-            { "id": "transportation", "type": "line", "source": "openmaptiles", "source-layer": "transportation", "paint": { "line-color": "#ffffff", "line-width": 3 } }
+            { "id": "transportation", "type": "line", "source": "openmaptiles", "source-layer": "transportation", "paint": { "line-color": "#ffffff", "line-width": 3 } },
+            {
+              "id": "transportation_name",
+              "type": "symbol",
+              "source": "openmaptiles",
+              "source-layer": "transportation_name",
+              "layout": {
+                "text-field": "{name}",
+                "text-font": ["Noto Sans Regular"],
+                "text-size": 12,
+                "symbol-placement": "line"
+              },
+              "paint": { "text-color": "#333333", "text-halo-color": "#ffffff", "text-halo-width": 1 }
+            },
+            {
+              "id": "place",
+              "type": "symbol",
+              "source": "openmaptiles",
+              "source-layer": "place",
+              "layout": {
+                "text-field": "{name}",
+                "text-font": ["Noto Sans Regular"],
+                "text-size": 14
+              },
+              "paint": { "text-color": "#222222", "text-halo-color": "#ffffff", "text-halo-width": 1 }
+            },
+            {
+              "id": "poi",
+              "type": "symbol",
+              "source": "openmaptiles",
+              "source-layer": "poi",
+              "layout": {
+                "text-field": "{name}",
+                "text-font": ["Noto Sans Regular"],
+                "text-size": 11
+              },
+              "paint": { "text-color": "#666666" }
+            }
           ]
         }
         """.trimIndent()
@@ -208,14 +246,12 @@ class MainActivity : Activity(), SensorEventListener {
             style.addSource(source)
             locationSource = source
 
-            // White halo circle
             style.addLayer(
                 CircleLayer("user-dot-halo", "user-location").withProperties(
                     PropertyFactory.circleRadius(11f),
                     PropertyFactory.circleColor(Color.argb(90, 30, 120, 255))
                 )
             )
-            // Solid blue dot
             style.addLayer(
                 CircleLayer("user-dot", "user-location").withProperties(
                     PropertyFactory.circleRadius(7f),
@@ -229,8 +265,7 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun updateUserArrow(lat: Double, lon: Double, bearingDeg: Double) {
         try {
-            // Build a small triangular arrow GeoJSON polygon pointing along the bearing
-            val dist = 0.00035 // ~35 meters ahead in degrees
+            val dist = 0.00035
             val rad = Math.toRadians(bearingDeg)
             val tipLat = lat + cos(rad) * dist
             val tipLon = lon + sin(rad) * dist
@@ -253,8 +288,7 @@ class MainActivity : Activity(), SensorEventListener {
                     )
                 )
             )
-            val feature = Feature.fromGeometry(arrow)
-            locationSource?.setGeoJson(feature)
+            locationSource?.setGeoJson(Feature.fromGeometry(arrow))
         } catch (_: Exception) {}
     }
 
