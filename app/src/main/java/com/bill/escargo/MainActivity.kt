@@ -34,7 +34,10 @@ import org.maplibre.geojson.Feature
 import org.maplibre.geojson.FeatureCollection
 import org.maplibre.geojson.Point
 import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.util.Locale
+import kotlin.concurrent.thread
 import kotlin.math.*
 
 class MainActivity : Activity(), SensorEventListener {
@@ -47,6 +50,7 @@ class MainActivity : Activity(), SensorEventListener {
     private var locationSource: GeoJsonSource? = null
     private var firstFix = true
     private var headingUpMode = true
+    private var glyphServer: ServerSocket? = null
 
     private val fusedClient by lazy { LocationServices.getFusedLocationProviderClient(this) }
     private val sensorManager by lazy { getSystemService(Context.SENSOR_SERVICE) as SensorManager }
@@ -264,9 +268,11 @@ class MainActivity : Activity(), SensorEventListener {
         val mbtilesFile = File("/storage/emulated/0/osmdroid/new-hampshire.mbtiles")
         if (!mbtilesFile.exists()) return
 
+        val port = startGlyphServer()
         val styleJson = """
         {
           "version": 8,
+          "glyphs": "http://127.0.0.1:$port/fonts/{fontstack}/{range}.pbf",
           "sources": {
             "openmaptiles": {
               "type": "vector",
@@ -277,7 +283,44 @@ class MainActivity : Activity(), SensorEventListener {
             { "id": "background", "type": "background", "paint": { "background-color": "#f8f4f0" } },
             { "id": "water", "type": "fill", "source": "openmaptiles", "source-layer": "water", "paint": { "fill-color": "#a0c8f0" } },
             { "id": "building", "type": "fill", "source": "openmaptiles", "source-layer": "building", "paint": { "fill-color": "#e6e2dd" } },
-            { "id": "transportation", "type": "line", "source": "openmaptiles", "source-layer": "transportation", "paint": { "line-color": "#ffffff", "line-width": 3 } }
+            { "id": "transportation", "type": "line", "source": "openmaptiles", "source-layer": "transportation", "paint": { "line-color": "#ffffff", "line-width": 3 } },
+            {
+              "id": "transportation_name",
+              "type": "symbol",
+              "source": "openmaptiles",
+              "source-layer": "transportation_name",
+              "layout": {
+                "text-field": "{name}",
+                "text-font": ["NotoSansRegular"],
+                "text-size": 12,
+                "symbol-placement": "line"
+              },
+              "paint": { "text-color": "#333333", "text-halo-color": "#ffffff", "text-halo-width": 1 }
+            },
+            {
+              "id": "place",
+              "type": "symbol",
+              "source": "openmaptiles",
+              "source-layer": "place",
+              "layout": {
+                "text-field": "{name}",
+                "text-font": ["NotoSansRegular"],
+                "text-size": 14
+              },
+              "paint": { "text-color": "#222222", "text-halo-color": "#ffffff", "text-halo-width": 1 }
+            },
+            {
+              "id": "poi",
+              "type": "symbol",
+              "source": "openmaptiles",
+              "source-layer": "poi",
+              "layout": {
+                "text-field": "{name}",
+                "text-font": ["NotoSansRegular"],
+                "text-size": 11
+              },
+              "paint": { "text-color": "#666666" }
+            }
           ]
         }
         """.trimIndent()
@@ -295,6 +338,54 @@ class MainActivity : Activity(), SensorEventListener {
                 }
             })
         }
+    }
+
+    private fun startGlyphServer(): Int {
+        val socket = ServerSocket(0, 0, InetAddress.getByName("127.0.0.1"))
+        glyphServer = socket
+        val port = socket.localPort
+        thread(start = true) {
+            try {
+                while (!socket.isClosed) {
+                    val client = socket.accept()
+                    thread(start = true) {
+                        try {
+                            client.use { sock ->
+                                val reader = sock.getInputStream().bufferedReader()
+                                val reqLine = reader.readLine() ?: return@use
+                                val path = reqLine.split(" ").getOrNull(1) ?: "/"
+                                while (true) {
+                                    val l = reader.readLine() ?: break
+                                    if (l.isEmpty()) break
+                                }
+                                val out = sock.getOutputStream()
+                                if (path.startsWith("/fonts/")) {
+                                    val rel = path.removePrefix("/fonts/")
+                                    val bytes = try {
+                                        assets.open("fonts/$rel").use { it.readBytes() }
+                                    } catch (e: Exception) { null }
+                                    if (bytes != null) {
+                                        val header = "HTTP/1.1 200 OK\r\n" +
+                                            "Content-Type: application/x-protobuf\r\n" +
+                                            "Access-Control-Allow-Origin: *\r\n" +
+                                            "Content-Length: ${bytes.size}\r\n" +
+                                            "Connection: close\r\n\r\n"
+                                        out.write(header.toByteArray())
+                                        out.write(bytes)
+                                    } else {
+                                        out.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".toByteArray())
+                                    }
+                                } else {
+                                    out.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".toByteArray())
+                                }
+                                out.flush()
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        return port
     }
 
     private fun addUserArrow(style: Style) {
@@ -440,6 +531,7 @@ class MainActivity : Activity(), SensorEventListener {
         mapView.onDestroy()
         try { roadsDb?.close() } catch (_: Exception) {}
         try { tts?.shutdown() } catch (_: Exception) {}
+        try { glyphServer?.close() } catch (_: Exception) {}
     }
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
