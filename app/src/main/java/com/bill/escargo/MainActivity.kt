@@ -32,7 +32,10 @@ import org.maplibre.geojson.Feature
 import org.maplibre.geojson.FeatureCollection
 import org.maplibre.geojson.Point
 import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.util.Locale
+import kotlin.concurrent.thread
 import kotlin.math.*
 
 class MainActivity : Activity(), SensorEventListener {
@@ -44,6 +47,7 @@ class MainActivity : Activity(), SensorEventListener {
     private var locationSource: GeoJsonSource? = null
     private var firstFix = true
     private var headingUpMode = true
+    private var glyphServer: ServerSocket? = null
 
     private val fusedClient by lazy { LocationServices.getFusedLocationProviderClient(this) }
     private val sensorManager by lazy { getSystemService(Context.SENSOR_SERVICE) as SensorManager }
@@ -166,13 +170,13 @@ class MainActivity : Activity(), SensorEventListener {
     private fun setupMap() {
         val mbtilesFile = File("/storage/emulated/0/osmdroid/new-hampshire.mbtiles")
         diagView.text = "MBTiles exists: ${mbtilesFile.exists()} (${mbtilesFile.length()} B)\n${mbtilesFile.absolutePath}"
-
         if (!mbtilesFile.exists()) return
 
+        val port = startGlyphServer()
         val styleJson = """
         {
           "version": 8,
-          "glyphs": "file:///android_asset/fonts/{fontstack}/{range}.pbf",
+          "glyphs": "http://127.0.0.1:$port/fonts/{fontstack}/{range}.pbf",
           "sources": {
             "openmaptiles": {
               "type": "vector",
@@ -240,12 +244,62 @@ class MainActivity : Activity(), SensorEventListener {
         }
     }
 
+    private fun startGlyphServer(): Int {
+        val socket = ServerSocket(0, 0, InetAddress.getByName("127.0.0.1"))
+        glyphServer = socket
+        val port = socket.localPort
+        thread(start = true) {
+            try {
+                while (!socket.isClosed) {
+                    val client = socket.accept()
+                    thread(start = true) {
+                        try {
+                            client.use { sock ->
+                                val reader = sock.getInputStream().bufferedReader()
+                                val reqLine = reader.readLine() ?: return@use
+                                val path = reqLine.split(" ").getOrNull(1) ?: "/"
+                                while (true) {
+                                    val l = reader.readLine() ?: break
+                                    if (l.isEmpty()) break
+                                }
+                                val out = sock.getOutputStream()
+                                if (path.startsWith("/fonts/")) {
+                                    // /fonts/Noto%20Sans%20Regular/0-255.pbf
+                                    val rel = path.removePrefix("/fonts/").replace("%20", " ")
+                                    val bytes = try {
+                                        assets.open("fonts/$rel").use { it.readBytes() }
+                                    } catch (e: Exception) {
+                                        null
+                                    }
+                                    if (bytes != null) {
+                                        val header = "HTTP/1.1 200 OK\r\n" +
+                                            "Content-Type: application/x-protobuf\r\n" +
+                                            "Access-Control-Allow-Origin: *\r\n" +
+                                            "Content-Length: ${bytes.size}\r\n" +
+                                            "Connection: close\r\n\r\n"
+                                        out.write(header.toByteArray())
+                                        out.write(bytes)
+                                    } else {
+                                        out.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".toByteArray())
+                                    }
+                                } else {
+                                    out.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".toByteArray())
+                                }
+                                out.flush()
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        return port
+    }
+
     private fun addUserArrow(style: Style) {
         try {
             val source = GeoJsonSource("user-location", FeatureCollection.fromFeatures(emptyArray()))
             style.addSource(source)
             locationSource = source
-
             style.addLayer(
                 CircleLayer("user-dot-halo", "user-location").withProperties(
                     PropertyFactory.circleRadius(11f),
@@ -334,7 +388,6 @@ class MainActivity : Activity(), SensorEventListener {
                     distanceMeters += ds
                     val lat = anchorLat + northMeters / 111320.0
                     val lon = anchorLon + eastMeters / (111320.0 * cos(Math.toRadians(anchorLat)))
-
                     updateUserArrow(lat, lon, headingDeg)
 
                     val map = mapLibreMap
@@ -382,6 +435,7 @@ class MainActivity : Activity(), SensorEventListener {
         fusedClient.removeLocationUpdates(locationCallback)
         sensorManager.unregisterListener(this)
         mapView.onDestroy()
+        try { glyphServer?.close() } catch (_: Exception) {}
     }
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
