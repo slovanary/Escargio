@@ -22,13 +22,15 @@ import com.google.android.gms.location.Priority
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.geometry.LatLng
-import org.maplibre.android.location.LocationComponentActivationOptions
-import org.maplibre.android.location.LocationComponentOptions
-import org.maplibre.android.location.modes.CameraMode
-import org.maplibre.android.location.modes.RenderMode
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
+import org.maplibre.android.style.layers.CircleLayer
+import org.maplibre.android.style.layers.PropertyFactory
+import org.maplibre.android.style.sources.GeoJsonSource
+import org.maplibre.geojson.Feature
+import org.maplibre.geojson.FeatureCollection
+import org.maplibre.geojson.Point
 import java.io.File
 import java.util.Locale
 import kotlin.math.*
@@ -39,7 +41,9 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var statusView: TextView
     private lateinit var diagView: TextView
     private var mapLibreMap: MapLibreMap? = null
+    private var locationSource: GeoJsonSource? = null
     private var firstFix = true
+    private var headingUpMode = true
 
     private val fusedClient by lazy { LocationServices.getFusedLocationProviderClient(this) }
     private val sensorManager by lazy { getSystemService(Context.SENSOR_SERVICE) as SensorManager }
@@ -80,6 +84,8 @@ class MainActivity : Activity(), SensorEventListener {
                 northMeters = 0.0
                 eastMeters = 0.0
 
+                updateUserDot(point.latitude, point.longitude, gpsBearing)
+
                 val map = mapLibreMap
                 if (map != null) {
                     val builder = CameraPosition.Builder().target(point)
@@ -87,22 +93,12 @@ class MainActivity : Activity(), SensorEventListener {
                         builder.zoom(14.0)
                         firstFix = false
                     }
+                    if (headingUpMode && gpsSpeedKmh > 5f) {
+                        builder.bearing(gpsBearing.toDouble())
+                    } else if (gpsSpeedKmh <= 2f) {
+                        builder.bearing(0.0)
+                    }
                     map.cameraPosition = builder.build()
-
-                    // Update built-in blue location dot if enabled
-                    try {
-                        val lc = map.locationComponent
-                        lc.forceLocationUpdate(
-                            android.location.Location("fused").apply {
-                                latitude = loc.latitude
-                                longitude = loc.longitude
-                                bearing = gpsBearing
-                                accuracy = loc.accuracy
-                                speed = loc.speed
-                                time = System.currentTimeMillis()
-                            }
-                        )
-                    } catch (_: Exception) {}
                 }
 
                 statusView.text = String.format(
@@ -176,6 +172,7 @@ class MainActivity : Activity(), SensorEventListener {
         val styleJson = """
         {
           "version": 8,
+          "glyphs": "file:///android_asset/fonts/{fontstack}/{range}.pbf",
           "sources": {
             "openmaptiles": {
               "type": "vector",
@@ -186,7 +183,44 @@ class MainActivity : Activity(), SensorEventListener {
             { "id": "background", "type": "background", "paint": { "background-color": "#f8f4f0" } },
             { "id": "water", "type": "fill", "source": "openmaptiles", "source-layer": "water", "paint": { "fill-color": "#a0c8f0" } },
             { "id": "building", "type": "fill", "source": "openmaptiles", "source-layer": "building", "paint": { "fill-color": "#e6e2dd" } },
-            { "id": "transportation", "type": "line", "source": "openmaptiles", "source-layer": "transportation", "paint": { "line-color": "#ffffff", "line-width": 3 } }
+            { "id": "transportation", "type": "line", "source": "openmaptiles", "source-layer": "transportation", "paint": { "line-color": "#ffffff", "line-width": 3 } },
+            {
+              "id": "transportation_name",
+              "type": "symbol",
+              "source": "openmaptiles",
+              "source-layer": "transportation_name",
+              "layout": {
+                "text-field": "{name}",
+                "text-font": ["Noto Sans Regular"],
+                "text-size": 12,
+                "symbol-placement": "line"
+              },
+              "paint": { "text-color": "#333333", "text-halo-color": "#ffffff", "text-halo-width": 1 }
+            },
+            {
+              "id": "place",
+              "type": "symbol",
+              "source": "openmaptiles",
+              "source-layer": "place",
+              "layout": {
+                "text-field": "{name}",
+                "text-font": ["Noto Sans Regular"],
+                "text-size": 14
+              },
+              "paint": { "text-color": "#222222", "text-halo-color": "#ffffff", "text-halo-width": 1 }
+            },
+            {
+              "id": "poi",
+              "type": "symbol",
+              "source": "openmaptiles",
+              "source-layer": "poi",
+              "layout": {
+                "text-field": "{name}",
+                "text-font": ["Noto Sans Regular"],
+                "text-size": 11
+              },
+              "paint": { "text-color": "#666666" }
+            }
           ]
         }
         """.trimIndent()
@@ -196,32 +230,38 @@ class MainActivity : Activity(), SensorEventListener {
             val styleBuilder: Style.Builder = Style.Builder().fromJson(styleJson)
             map.setStyle(styleBuilder, object : Style.OnStyleLoaded {
                 override fun onStyleLoaded(style: Style) {
+                    addUserDotLayer(style)
                     map.cameraPosition = CameraPosition.Builder()
                         .target(LatLng(42.86, -71.49))
                         .zoom(14.0)
                         .build()
-                    enableLocationDot(map, style)
                 }
             })
         }
     }
 
-    private fun enableLocationDot(map: MapLibreMap, style: Style) {
+    private fun addUserDotLayer(style: Style) {
         try {
-            val opts = LocationComponentOptions.builder(this)
-                .pulseEnabled(true)
-                .bearingTintColor(Color.WHITE)
-                .accuracyColor(Color.argb(60, 30, 120, 255))
-                .build()
-            val activationOptions = LocationComponentActivationOptions.builder(this, style)
-                .locationComponentOptions(opts)
-                .useDefaultLocationEngine(false)
-                .build()
-            val lc = map.locationComponent
-            lc.activateLocationComponent(activationOptions)
-            lc.isLocationComponentEnabled = true
-            lc.cameraMode = CameraMode.NONE
-            lc.renderMode = RenderMode.COMPASS
+            val empty = FeatureCollection.fromFeatures(emptyArray())
+            val source = GeoJsonSource("user-location", empty)
+            style.addSource(source)
+            locationSource = source
+
+            val circle = CircleLayer("user-dot", "user-location").withProperties(
+                PropertyFactory.circleRadius(7f),
+                PropertyFactory.circleColor(Color.parseColor("#1E78FF")),
+                PropertyFactory.circleStrokeWidth(2f),
+                PropertyFactory.circleStrokeColor(Color.WHITE)
+            )
+            style.addLayer(circle)
+        } catch (_: Exception) {}
+    }
+
+    private fun updateUserDot(lat: Double, lon: Double, bearing: Float) {
+        try {
+            val feature = Feature.fromGeometry(Point.fromLngLat(lon, lat))
+            feature.addStringProperty("bearing", bearing.toString())
+            locationSource?.setGeoJson(feature)
         } catch (_: Exception) {}
     }
 
@@ -267,8 +307,18 @@ class MainActivity : Activity(), SensorEventListener {
                     distanceMeters += ds
                     val lat = anchorLat + northMeters / 111320.0
                     val lon = anchorLon + eastMeters / (111320.0 * cos(Math.toRadians(anchorLat)))
-                    val point = LatLng(lat, lon)
-                    mapLibreMap?.cameraPosition = CameraPosition.Builder().target(point).build()
+
+                    updateUserDot(lat, lon, headingDeg.toFloat())
+
+                    val map = mapLibreMap
+                    if (map != null) {
+                        val builder = CameraPosition.Builder().target(LatLng(lat, lon))
+                        if (headingUpMode && speedMps * 3.6 > 5.0) {
+                            builder.bearing(headingDeg)
+                        }
+                        map.cameraPosition = builder.build()
+                    }
+
                     statusView.text = String.format(
                         Locale.US,
                         "IMU LAT: %.6f LON: %.6f\nSPD: %.1f km/h HDG: %.1f°\nDIST: %.0f m",
