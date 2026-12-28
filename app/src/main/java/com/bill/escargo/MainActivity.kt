@@ -195,7 +195,7 @@ class MainActivity : Activity(), SensorEventListener {
               "source-layer": "transportation_name",
               "layout": {
                 "text-field": "{name}",
-                "text-font": ["Noto Sans Regular"],
+                "text-font": ["NotoSansRegular"],
                 "text-size": 12,
                 "symbol-placement": "line"
               },
@@ -208,7 +208,7 @@ class MainActivity : Activity(), SensorEventListener {
               "source-layer": "place",
               "layout": {
                 "text-field": "{name}",
-                "text-font": ["Noto Sans Regular"],
+                "text-font": ["NotoSansRegular"],
                 "text-size": 14
               },
               "paint": { "text-color": "#222222", "text-halo-color": "#ffffff", "text-halo-width": 1 }
@@ -220,7 +220,7 @@ class MainActivity : Activity(), SensorEventListener {
               "source-layer": "poi",
               "layout": {
                 "text-field": "{name}",
-                "text-font": ["Noto Sans Regular"],
+                "text-font": ["NotoSansRegular"],
                 "text-size": 11
               },
               "paint": { "text-color": "#666666" }
@@ -265,7 +265,7 @@ class MainActivity : Activity(), SensorEventListener {
                                 val out = sock.getOutputStream()
                                 if (path.startsWith("/fonts/")) {
                                     // /fonts/Noto%20Sans%20Regular/0-255.pbf
-                                    val rel = path.removePrefix("/fonts/").replace("%20", " ")
+                                    val rel = path.removePrefix("/fonts/")
                                     val bytes = try {
                                         assets.open("fonts/$rel").use { it.readBytes() }
                                     } catch (e: Exception) {
