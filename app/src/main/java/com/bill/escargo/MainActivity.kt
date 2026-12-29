@@ -76,7 +76,6 @@ class MainActivity : Activity(), SensorEventListener {
     private var lastGyroZ = 0.0
     private var smoothedAFwd = 0.0
 
-    // Camera hooks
     private var visualSpeedMps = 0.0
     private var visualYawRate = 0.0
     private var visualValidFrames = 0
@@ -94,7 +93,7 @@ class MainActivity : Activity(), SensorEventListener {
         MapLibre.getInstance(this)
 
         for (i in 0 until 6) P[i][i] = 1.0
-        P[2][2] = 1.0
+        P[2][2] = 0.5
         P[3][3] = 0.05
         P[4][4] = 0.001
         P[5][5] = 0.01
@@ -114,10 +113,8 @@ class MainActivity : Activity(), SensorEventListener {
                 if (firstFix) {
                     anchorLat = loc.latitude
                     anchorLon = loc.longitude
-                    x[0] = 0.0
-                    x[1] = 0.0
-                    x[2] = gpsSpeed
-                    x[3] = gpsBearingRad
+                    x[0] = 0.0; x[1] = 0.0
+                    x[2] = gpsSpeed; x[3] = gpsBearingRad
                     firstFix = false
                 }
 
@@ -150,8 +147,8 @@ class MainActivity : Activity(), SensorEventListener {
                 statusView.text = String.format(
                     Locale.US,
                     "GPS: %.6f, %.6f\nEKF: %.6f, %.6f\nSPD: %.1f km/h HDG: %.1f°\nDIST: %.0f m",
-                    loc.latitude, loc.longitude,
-                    lat, lon, x[2] * 3.6, (Math.toDegrees(x[3]) + 360.0) % 360.0, distanceMeters
+                    loc.latitude, loc.longitude, lat, lon,
+                    x[2] * 3.6, (Math.toDegrees(x[3]) + 360.0) % 360.0, distanceMeters
                 )
 
                 if (loc.accuracy < 15f) stableFixCount++ else stableFixCount = 0
@@ -212,18 +209,20 @@ class MainActivity : Activity(), SensorEventListener {
         if (needed.isNotEmpty()) requestPermissions(needed.toTypedArray(), 1001) else startAll()
     }
 
-    // ---------------- 6-state EKF ----------------
     private fun predict(dt: Double, aFwdRaw: Double, gyroZ: Double) {
         val v = x[2]
         val h = x[3]
         val gyroBias = x[4]
         val accelBias = x[5]
 
-        val aFwd = aFwdRaw - accelBias
+        val aBiasCorrected = aFwdRaw - accelBias
+        // Snap tiny accelerations to zero to stop stationary drift
+        val aFwdEffective = if (abs(aBiasCorrected) < 0.2) 0.0 else aBiasCorrected
 
         x[0] += v * cos(h) * dt
         x[1] += v * sin(h) * dt
-        x[2] = max(0.0, v + aFwd * dt)
+        x[2] = max(0.0, v + aFwdEffective * dt)
+        if (x[2] < 0.05) x[2] = 0.0   // velocity floor: snap tiny v to zero
         x[3] = (h + (gyroZ - gyroBias) * dt + 2 * PI) % (2 * PI)
 
         val F = Array(6) { DoubleArray(6) }
@@ -236,10 +235,10 @@ class MainActivity : Activity(), SensorEventListener {
         F[3][4] = -dt
 
         val Q = Array(6) { DoubleArray(6) }
-        Q[0][0] = 0.05 * dt
-        Q[1][1] = 0.05 * dt
-        Q[2][2] = 0.5 * dt
-        Q[3][3] = 0.01 * dt
+        Q[0][0] = 0.02 * dt
+        Q[1][1] = 0.02 * dt
+        Q[2][2] = 0.3 * dt
+        Q[3][3] = 0.005 * dt
         Q[4][4] = 0.0001 * dt
         Q[5][5] = 0.0004 * dt
 
@@ -300,7 +299,6 @@ class MainActivity : Activity(), SensorEventListener {
         for (i in 0 until 6) for (j in 0 until 6) P[i][j] = newP[i][j]
     }
 
-    // ---------------- Sensors ----------------
     private fun startAll() {
         startLocationUpdates()
         startImu()
@@ -344,15 +342,15 @@ class MainActivity : Activity(), SensorEventListener {
                 val wy = rotationMatrix[3] * ax + rotationMatrix[4] * ay + rotationMatrix[5] * az
                 val aFwd = wx * sin(hRad) + wy * cos(hRad)
 
-                // Low-pass + deadband
                 smoothedAFwd = 0.8 * smoothedAFwd + 0.2 * aFwd
-                val aFwdFiltered = if (abs(smoothedAFwd) < 0.12) 0.0 else smoothedAFwd
+                val aFwdFiltered = if (abs(smoothedAFwd) < 0.15) 0.0 else smoothedAFwd
 
                 predict(dt, aFwdFiltered, lastGyroZ)
 
-                if (abs(aFwd) < 0.15 && abs(x[2]) < 0.3) {
+                if (abs(aFwd) < 0.4 && abs(x[2]) < 0.8) {
                     stillFrames++
-                    if (stillFrames > 15) zuptUpdate()
+                    if (stillFrames > 10) zuptUpdate()
+                    if (stillFrames > 30) x[2] = 0.0
                 } else {
                     stillFrames = 0
                 }
@@ -390,7 +388,6 @@ class MainActivity : Activity(), SensorEventListener {
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
-    // ---------------- Map / overlays / roads / glyphs ----------------
     private fun setupMap() {
         val mbtilesFile = File("/storage/emulated/0/osmdroid/new-hampshire.mbtiles")
         if (!mbtilesFile.exists()) return
