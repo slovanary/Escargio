@@ -63,7 +63,6 @@ class MainActivity : Activity(), SensorEventListener {
     private var anchorLon = -71.49
     private var distanceMeters = 0.0
 
-    // 6-state EKF: [north_m, east_m, v_fwd, heading_rad, gyro_bias, accel_bias_fwd]
     private val x = DoubleArray(6)
     private val P = Array(6) { DoubleArray(6) }
     private var lastImuTimeNs = 0L
@@ -82,9 +81,11 @@ class MainActivity : Activity(), SensorEventListener {
 
     private var roadsDb: SQLiteDatabase? = null
     private var tts: TextToSpeech? = null
+    private var ttsReady = false
     private var lastSpokenCross: String? = null
     private var lastSpokenTimeMs = 0L
     private var lastQueryTimeMs = 0L
+    private var lastDisplayedCross: String? = null
 
     private lateinit var locationCallback: LocationCallback
 
@@ -99,7 +100,11 @@ class MainActivity : Activity(), SensorEventListener {
         P[5][5] = 0.01
 
         tts = TextToSpeech(this) { status ->
-            if (status == TextToSpeech.SUCCESS) tts?.language = Locale.US
+            if (status == TextToSpeech.SUCCESS) {
+                val res = tts?.setLanguage(Locale.US)
+                tts?.setSpeechRate(0.95f)
+                ttsReady = (res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED)
+            }
         }
 
         locationCallback = object : LocationCallback() {
@@ -132,23 +137,21 @@ class MainActivity : Activity(), SensorEventListener {
 
                 val lat = anchorLat + x[0] / 111320.0
                 val lon = anchorLon + x[1] / (111320.0 * max(cosAnchorLat, 0.2))
-                updateUserArrow(lat, lon, (Math.toDegrees(x[3]) + 360.0) % 360.0)
-                scheduleCrossStreetCheck(lat, lon, (Math.toDegrees(x[3]) + 360.0) % 360.0)
+                val hdg = (Math.toDegrees(x[3]) + 360.0) % 360.0
+                updateUserArrow(lat, lon, hdg)
+                scheduleCrossStreetCheck(lat, lon, hdg)
 
                 val map = mapLibreMap
                 if (map != null) {
                     val builder = CameraPosition.Builder().target(LatLng(lat, lon))
-                    if (headingUpMode && x[2] * 3.6 > 5.0) {
-                        builder.bearing((Math.toDegrees(x[3]) + 360.0) % 360.0)
-                    }
+                    if (headingUpMode && x[2] * 3.6 > 5.0) builder.bearing(hdg)
                     map.cameraPosition = builder.build()
                 }
 
                 statusView.text = String.format(
                     Locale.US,
                     "GPS: %.6f, %.6f\nEKF: %.6f, %.6f\nSPD: %.1f km/h HDG: %.1f°\nDIST: %.0f m",
-                    loc.latitude, loc.longitude, lat, lon,
-                    x[2] * 3.6, (Math.toDegrees(x[3]) + 360.0) % 360.0, distanceMeters
+                    loc.latitude, loc.longitude, lat, lon, x[2] * 3.6, hdg, distanceMeters
                 )
 
                 if (loc.accuracy < 15f) stableFixCount++ else stableFixCount = 0
@@ -162,8 +165,7 @@ class MainActivity : Activity(), SensorEventListener {
         val root = FrameLayout(this)
         mapView = MapView(this)
         root.addView(mapView, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.MATCH_PARENT
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
         ))
 
         val overlay = LinearLayout(this).apply {
@@ -172,33 +174,28 @@ class MainActivity : Activity(), SensorEventListener {
         }
         statusView = TextView(this).apply {
             text = "Waiting for GPS..."
-            textSize = 12f
-            setTextColor(Color.YELLOW)
+            textSize = 12f; setTextColor(Color.YELLOW)
             setPadding(16, 12, 16, 4)
         }
         overlay.addView(statusView)
 
         crossStreetView = TextView(this).apply {
             text = "CROSS STREET: --"
-            textSize = 13f
-            setTextColor(Color.GREEN)
+            textSize = 13f; setTextColor(Color.GREEN)
             setPadding(16, 4, 16, 4)
         }
         overlay.addView(crossStreetView)
 
         diagView = TextView(this).apply {
             text = "EKF6 ready"
-            textSize = 10f
-            setTextColor(Color.CYAN)
+            textSize = 10f; setTextColor(Color.CYAN)
             setPadding(16, 0, 16, 12)
         }
         overlay.addView(diagView)
 
         root.addView(overlay, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT
         ))
-
         setContentView(root)
 
         val needed = mutableListOf<String>()
@@ -210,74 +207,50 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     private fun predict(dt: Double, aFwdRaw: Double, gyroZ: Double) {
-        val v = x[2]
-        val h = x[3]
-        val gyroBias = x[4]
-        val accelBias = x[5]
-
+        val v = x[2]; val h = x[3]; val gyroBias = x[4]; val accelBias = x[5]
         val aBiasCorrected = aFwdRaw - accelBias
-        // Snap tiny accelerations to zero to stop stationary drift
         val aFwdEffective = if (abs(aBiasCorrected) < 0.2) 0.0 else aBiasCorrected
 
         x[0] += v * cos(h) * dt
         x[1] += v * sin(h) * dt
         x[2] = max(0.0, v + aFwdEffective * dt)
-        if (x[2] < 0.05) x[2] = 0.0   // velocity floor: snap tiny v to zero
+        if (x[2] < 0.05) x[2] = 0.0
         x[3] = (h + (gyroZ - gyroBias) * dt + 2 * PI) % (2 * PI)
 
         val F = Array(6) { DoubleArray(6) }
         for (i in 0 until 6) F[i][i] = 1.0
-        F[0][2] = cos(h) * dt
-        F[0][3] = -v * sin(h) * dt
-        F[1][2] = sin(h) * dt
-        F[1][3] = v * cos(h) * dt
-        F[2][5] = -dt
-        F[3][4] = -dt
+        F[0][2] = cos(h) * dt; F[0][3] = -v * sin(h) * dt
+        F[1][2] = sin(h) * dt; F[1][3] = v * cos(h) * dt
+        F[2][5] = -dt; F[3][4] = -dt
 
         val Q = Array(6) { DoubleArray(6) }
-        Q[0][0] = 0.02 * dt
-        Q[1][1] = 0.02 * dt
-        Q[2][2] = 0.3 * dt
-        Q[3][3] = 0.005 * dt
-        Q[4][4] = 0.0001 * dt
-        Q[5][5] = 0.0004 * dt
+        Q[0][0] = 0.02 * dt; Q[1][1] = 0.02 * dt
+        Q[2][2] = 0.3 * dt; Q[3][3] = 0.005 * dt
+        Q[4][4] = 0.0001 * dt; Q[5][5] = 0.0004 * dt
 
         val FP = Array(6) { DoubleArray(6) }
         for (i in 0 until 6) for (j in 0 until 6) {
-            var s = 0.0
-            for (k in 0 until 6) s += F[i][k] * P[k][j]
-            FP[i][j] = s
+            var s = 0.0; for (k in 0 until 6) s += F[i][k] * P[k][j]; FP[i][j] = s
         }
         val FPFt = Array(6) { DoubleArray(6) }
         for (i in 0 until 6) for (j in 0 until 6) {
-            var s = 0.0
-            for (k in 0 until 6) s += FP[i][k] * F[j][k]
-            FPFt[i][j] = s
+            var s = 0.0; for (k in 0 until 6) s += FP[i][k] * F[j][k]; FPFt[i][j] = s
         }
         for (i in 0 until 6) for (j in 0 until 6) P[i][j] = FPFt[i][j] + Q[i][j]
     }
 
     private fun gpsUpdate(measN: Double, measE: Double, posVar: Double) {
-        updateScalar(0, measN, posVar)
-        updateScalar(1, measE, posVar)
+        updateScalar(0, measN, posVar); updateScalar(1, measE, posVar)
     }
-
     private fun gpsSpeedUpdate(v: Double, r: Double) = updateScalar(2, v, r)
-
     private fun gpsHeadingUpdate(h: Double, r: Double) {
         var diff = h - x[3]
         while (diff > PI) diff -= 2 * PI
         while (diff < -PI) diff += 2 * PI
         updateScalar(3, x[3] + diff, r)
     }
-
     private fun zuptUpdate() = updateScalar(2, 0.0, 0.05 * 0.05)
-
-    private fun visualUpdate() {
-        if (visualValidFrames > 3) {
-            updateScalar(2, visualSpeedMps, 1.5 * 1.5)
-        }
-    }
+    private fun visualUpdate() { if (visualValidFrames > 3) updateScalar(2, visualSpeedMps, 1.5 * 1.5) }
 
     private fun updateScalar(idx: Int, z: Double, r: Double) {
         val y = z - x[idx]
@@ -285,25 +258,19 @@ class MainActivity : Activity(), SensorEventListener {
         if (s <= 1e-9) return
         val K = DoubleArray(6) { P[it][idx] / s }
         for (i in 0 until 6) x[i] += K[i] * y
-
         val IminusKH = Array(6) { DoubleArray(6) }
         for (i in 0 until 6) for (j in 0 until 6) {
             IminusKH[i][j] = (if (i == j) 1.0 else 0.0) - K[i] * (if (j == idx) 1.0 else 0.0)
         }
         val newP = Array(6) { DoubleArray(6) }
         for (i in 0 until 6) for (j in 0 until 6) {
-            var s2 = 0.0
-            for (k in 0 until 6) s2 += IminusKH[i][k] * P[k][j]
-            newP[i][j] = s2
+            var s2 = 0.0; for (k in 0 until 6) s2 += IminusKH[i][k] * P[k][j]; newP[i][j] = s2
         }
         for (i in 0 until 6) for (j in 0 until 6) P[i][j] = newP[i][j]
     }
 
     private fun startAll() {
-        startLocationUpdates()
-        startImu()
-        openRoadsDb()
-        setupMap()
+        startLocationUpdates(); startImu(); openRoadsDb(); setupMap()
     }
 
     private fun startImu() {
@@ -324,9 +291,7 @@ class MainActivity : Activity(), SensorEventListener {
                 SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
                 hasRotation = true
             }
-            Sensor.TYPE_GYROSCOPE -> {
-                lastGyroZ = event.values[2].toDouble()
-            }
+            Sensor.TYPE_GYROSCOPE -> { lastGyroZ = event.values[2].toDouble() }
             Sensor.TYPE_LINEAR_ACCELERATION -> {
                 val nowNs = event.timestamp
                 val dt = if (lastImuTimeNs == 0L) 0.06 else (nowNs - lastImuTimeNs) / 1e9
@@ -351,18 +316,14 @@ class MainActivity : Activity(), SensorEventListener {
                     stillFrames++
                     if (stillFrames > 10) zuptUpdate()
                     if (stillFrames > 30) x[2] = 0.0
-                } else {
-                    stillFrames = 0
-                }
+                } else stillFrames = 0
 
                 if (imuOnlyMode) {
                     visualUpdate()
-
                     val cosAnchor = cos(Math.toRadians(anchorLat))
                     val lat = anchorLat + x[0] / 111320.0
                     val lon = anchorLon + x[1] / (111320.0 * max(cosAnchor, 0.2))
                     distanceMeters += x[2] * dt
-
                     val hdg = (Math.toDegrees(x[3]) + 360.0) % 360.0
                     updateUserArrow(lat, lon, hdg)
                     scheduleCrossStreetCheck(lat, lon, hdg)
@@ -370,12 +331,9 @@ class MainActivity : Activity(), SensorEventListener {
                     val map = mapLibreMap
                     if (map != null) {
                         val builder = CameraPosition.Builder().target(LatLng(lat, lon))
-                        if (headingUpMode && x[2] * 3.6 > 5.0) {
-                            builder.bearing(hdg)
-                        }
+                        if (headingUpMode && x[2] * 3.6 > 5.0) builder.bearing(hdg)
                         map.cameraPosition = builder.build()
                     }
-
                     statusView.text = String.format(
                         Locale.US,
                         "EKF LAT: %.6f LON: %.6f\nSPD: %.1f km/h HDG: %.1f°\nGB: %.4f AB: %.4f\nDIST: %.0f m",
@@ -391,60 +349,26 @@ class MainActivity : Activity(), SensorEventListener {
     private fun setupMap() {
         val mbtilesFile = File("/storage/emulated/0/osmdroid/new-hampshire.mbtiles")
         if (!mbtilesFile.exists()) return
-
         val port = startGlyphServer()
         val styleJson = """
         {
           "version": 8,
           "glyphs": "http://127.0.0.1:$port/fonts/{fontstack}/{range}.pbf",
-          "sources": {
-            "openmaptiles": {
-              "type": "vector",
-              "url": "mbtiles://${mbtilesFile.absolutePath}"
-            }
-          },
+          "sources": { "openmaptiles": { "type": "vector", "url": "mbtiles://${mbtilesFile.absolutePath}" } },
           "layers": [
             { "id": "background", "type": "background", "paint": { "background-color": "#f8f4f0" } },
             { "id": "water", "type": "fill", "source": "openmaptiles", "source-layer": "water", "paint": { "fill-color": "#a0c8f0" } },
             { "id": "building", "type": "fill", "source": "openmaptiles", "source-layer": "building", "paint": { "fill-color": "#e6e2dd" } },
             { "id": "transportation", "type": "line", "source": "openmaptiles", "source-layer": "transportation", "paint": { "line-color": "#ffffff", "line-width": 3 } },
-            {
-              "id": "transportation_name",
-              "type": "symbol",
-              "source": "openmaptiles",
-              "source-layer": "transportation_name",
-              "layout": {
-                "text-field": "{name}",
-                "text-font": ["NotoSansRegular"],
-                "text-size": 12,
-                "symbol-placement": "line"
-              },
-              "paint": { "text-color": "#333333", "text-halo-color": "#ffffff", "text-halo-width": 1 }
-            },
-            {
-              "id": "place",
-              "type": "symbol",
-              "source": "openmaptiles",
-              "source-layer": "place",
-              "layout": {
-                "text-field": "{name}",
-                "text-font": ["NotoSansRegular"],
-                "text-size": 14
-              },
-              "paint": { "text-color": "#222222", "text-halo-color": "#ffffff", "text-halo-width": 1 }
-            },
-            {
-              "id": "poi",
-              "type": "symbol",
-              "source": "openmaptiles",
-              "source-layer": "poi",
-              "layout": {
-                "text-field": "{name}",
-                "text-font": ["NotoSansRegular"],
-                "text-size": 11
-              },
-              "paint": { "text-color": "#666666" }
-            }
+            { "id": "transportation_name", "type": "symbol", "source": "openmaptiles", "source-layer": "transportation_name",
+              "layout": { "text-field": "{name}", "text-font": ["NotoSansRegular"], "text-size": 12, "symbol-placement": "line" },
+              "paint": { "text-color": "#333333", "text-halo-color": "#ffffff", "text-halo-width": 1 } },
+            { "id": "place", "type": "symbol", "source": "openmaptiles", "source-layer": "place",
+              "layout": { "text-field": "{name}", "text-font": ["NotoSansRegular"], "text-size": 14 },
+              "paint": { "text-color": "#222222", "text-halo-color": "#ffffff", "text-halo-width": 1 } },
+            { "id": "poi", "type": "symbol", "source": "openmaptiles", "source-layer": "poi",
+              "layout": { "text-field": "{name}", "text-font": ["NotoSansRegular"], "text-size": 11 },
+              "paint": { "text-color": "#666666" } }
           ]
         }
         """.trimIndent()
@@ -455,10 +379,7 @@ class MainActivity : Activity(), SensorEventListener {
             map.setStyle(styleBuilder, object : Style.OnStyleLoaded {
                 override fun onStyleLoaded(style: Style) {
                     addUserArrow(style)
-                    map.cameraPosition = CameraPosition.Builder()
-                        .target(LatLng(42.86, -71.49))
-                        .zoom(14.0)
-                        .build()
+                    map.cameraPosition = CameraPosition.Builder().target(LatLng(42.86, -71.49)).zoom(14.0).build()
                 }
             })
         }
@@ -478,30 +399,16 @@ class MainActivity : Activity(), SensorEventListener {
                                 val reader = sock.getInputStream().bufferedReader()
                                 val reqLine = reader.readLine() ?: return@use
                                 val path = reqLine.split(" ").getOrNull(1) ?: "/"
-                                while (true) {
-                                    val l = reader.readLine() ?: break
-                                    if (l.isEmpty()) break
-                                }
+                                while (true) { val l = reader.readLine() ?: break; if (l.isEmpty()) break }
                                 val out = sock.getOutputStream()
                                 if (path.startsWith("/fonts/")) {
                                     val rel = path.removePrefix("/fonts/")
-                                    val bytes = try {
-                                        assets.open("fonts/$rel").use { it.readBytes() }
-                                    } catch (e: Exception) { null }
+                                    val bytes = try { assets.open("fonts/$rel").use { it.readBytes() } } catch (e: Exception) { null }
                                     if (bytes != null) {
-                                        val header = "HTTP/1.1 200 OK\r\n" +
-                                            "Content-Type: application/x-protobuf\r\n" +
-                                            "Access-Control-Allow-Origin: *\r\n" +
-                                            "Content-Length: ${bytes.size}\r\n" +
-                                            "Connection: close\r\n\r\n"
-                                        out.write(header.toByteArray())
-                                        out.write(bytes)
-                                    } else {
-                                        out.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".toByteArray())
-                                    }
-                                } else {
-                                    out.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".toByteArray())
-                                }
+                                        val header = "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                                        out.write(header.toByteArray()); out.write(bytes)
+                                    } else out.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".toByteArray())
+                                } else out.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".toByteArray())
                                 out.flush()
                             }
                         } catch (_: Exception) {}
@@ -515,50 +422,26 @@ class MainActivity : Activity(), SensorEventListener {
     private fun addUserArrow(style: Style) {
         try {
             val source = GeoJsonSource("user-location", FeatureCollection.fromFeatures(emptyArray()))
-            style.addSource(source)
-            locationSource = source
-            style.addLayer(
-                CircleLayer("user-dot-halo", "user-location").withProperties(
-                    PropertyFactory.circleRadius(11f),
-                    PropertyFactory.circleColor(Color.argb(90, 30, 120, 255))
-                )
-            )
-            style.addLayer(
-                CircleLayer("user-dot", "user-location").withProperties(
-                    PropertyFactory.circleRadius(7f),
-                    PropertyFactory.circleColor(Color.parseColor("#1E78FF")),
-                    PropertyFactory.circleStrokeWidth(2f),
-                    PropertyFactory.circleStrokeColor(Color.WHITE)
-                )
-            )
+            style.addSource(source); locationSource = source
+            style.addLayer(CircleLayer("user-dot-halo", "user-location").withProperties(
+                PropertyFactory.circleRadius(11f), PropertyFactory.circleColor(Color.argb(90, 30, 120, 255))))
+            style.addLayer(CircleLayer("user-dot", "user-location").withProperties(
+                PropertyFactory.circleRadius(7f), PropertyFactory.circleColor(Color.parseColor("#1E78FF")),
+                PropertyFactory.circleStrokeWidth(2f), PropertyFactory.circleStrokeColor(Color.WHITE)))
         } catch (_: Exception) {}
     }
 
     private fun updateUserArrow(lat: Double, lon: Double, bearingDeg: Double) {
         try {
-            val dist = 0.00035
-            val rad = Math.toRadians(bearingDeg)
-            val tipLat = lat + cos(rad) * dist
-            val tipLon = lon + sin(rad) * dist
-            val leftBearing = Math.toRadians(bearingDeg + 150.0)
-            val rightBearing = Math.toRadians(bearingDeg - 150.0)
-            val baseDist = dist * 0.6
-            val leftLat = lat + cos(leftBearing) * baseDist
-            val leftLon = lon + sin(leftBearing) * baseDist
-            val rightLat = lat + cos(rightBearing) * baseDist
-            val rightLon = lon + sin(rightBearing) * baseDist
-
-            val arrow = org.maplibre.geojson.Polygon.fromLngLats(
-                listOf(
-                    listOf(
-                        Point.fromLngLat(lon, lat),
-                        Point.fromLngLat(leftLon, leftLat),
-                        Point.fromLngLat(tipLon, tipLat),
-                        Point.fromLngLat(rightLon, rightLat),
-                        Point.fromLngLat(lon, lat)
-                    )
-                )
-            )
+            val dist = 0.00035; val rad = Math.toRadians(bearingDeg)
+            val tipLat = lat + cos(rad) * dist; val tipLon = lon + sin(rad) * dist
+            val lb = Math.toRadians(bearingDeg + 150.0); val rb = Math.toRadians(bearingDeg - 150.0)
+            val bd = dist * 0.6
+            val lLat = lat + cos(lb) * bd; val lLon = lon + sin(lb) * bd
+            val rLat = lat + cos(rb) * bd; val rLon = lon + sin(rb) * bd
+            val arrow = org.maplibre.geojson.Polygon.fromLngLats(listOf(listOf(
+                Point.fromLngLat(lon, lat), Point.fromLngLat(lLon, lLat),
+                Point.fromLngLat(tipLon, tipLat), Point.fromLngLat(rLon, rLat), Point.fromLngLat(lon, lat))))
             locationSource?.setGeoJson(Feature.fromGeometry(arrow))
         } catch (_: Exception) {}
     }
@@ -568,30 +451,42 @@ class MainActivity : Activity(), SensorEventListener {
             try {
                 val dbFile = File("/storage/emulated/0/osmdroid/roads.db")
                 if (dbFile.exists()) {
-                    roadsDb = SQLiteDatabase.openDatabase(
-                        dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY
-                    )
+                    roadsDb = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
                     mainHandler.post { diagView.text = "ROADS DB: ${dbFile.length()} B" }
-                } else {
-                    mainHandler.post { diagView.text = "roads.db missing" }
-                }
-            } catch (e: Exception) {
-                mainHandler.post { diagView.text = "roads.db error: ${e.message}" }
-            }
+                } else mainHandler.post { diagView.text = "roads.db missing" }
+            } catch (e: Exception) { mainHandler.post { diagView.text = "roads.db error: ${e.message}" } }
         }
+    }
+
+    // ---------- NEW: proper segment-distance cross-street matching ----------
+    private fun pointToSegmentDistance(lat: Double, lon: Double, lat1: Double, lon1: Double, lat2: Double, lon2: Double): Pair<Double, Double> {
+        val cosLat = cos(Math.toRadians(lat))
+        val ax = (lon1 - lon) * 111320.0 * cosLat
+        val ay = (lat1 - lat) * 111320.0
+        val bx = (lon2 - lon) * 111320.0 * cosLat
+        val by = (lat2 - lat) * 111320.0
+
+        val vx = bx - ax; val vy = by - ay
+        val len2 = vx * vx + vy * vy
+        val t = if (len2 < 1e-6) 0.0 else ((-ax * vx - ay * vy) / len2).coerceIn(0.0, 1.0)
+
+        val px = ax + vx * t; val py = ay + vy * t
+        val dist = hypot(px, py)
+        val segBearing = (atan2(vx, vy) * 180.0 / PI + 360.0) % 360.0
+        return dist to segBearing
     }
 
     private fun scheduleCrossStreetCheck(lat: Double, lon: Double, bearing: Double) {
         val now = System.currentTimeMillis()
-        if (now - lastQueryTimeMs < 1500) return
+        if (now - lastQueryTimeMs < 1200) return
         lastQueryTimeMs = now
 
         dbExecutor.execute {
             val db = roadsDb ?: return@execute
             try {
                 val cosLat = cos(Math.toRadians(lat))
-                val searchLat = 0.0012
-                val searchLon = 0.0012 / max(cosLat, 0.2)
+                val searchLat = 0.003            // ~±330 m
+                val searchLon = 0.003 / max(cosLat, 0.2)
                 val cursor = db.rawQuery(
                     "SELECT name, lat1, lon1, lat2, lon2 FROM roads " +
                         "WHERE maxlat >= ? AND minlat <= ? AND maxlon >= ? AND minlon <= ? AND name IS NOT NULL",
@@ -605,7 +500,7 @@ class MainActivity : Activity(), SensorEventListener {
 
                 var bestName: String? = null
                 var bestDist = Double.MAX_VALUE
-                val hRad = Math.toRadians(bearing)
+                var bestAngleDiff = Double.MAX_VALUE
 
                 cursor.use { c ->
                     while (c.moveToNext()) {
@@ -615,30 +510,40 @@ class MainActivity : Activity(), SensorEventListener {
                         val lat2 = c.getDouble(3)
                         val lon2 = c.getDouble(4)
 
-                        val midLat = (lat1 + lat2) / 2.0
-                        val midLon = (lon1 + lon2) / 2.0
-                        val dN = (midLat - lat) * 111320.0
-                        val dE = (midLon - lon) * 111320.0 * cosLat
-                        val dist = hypot(dN, dE)
-                        if (dist > 150.0) continue
+                        val (dist, segBearing) = pointToSegmentDistance(lat, lon, lat1, lon1, lat2, lon2)
+                        if (dist > 220.0) continue
 
-                        val angle = atan2(dE, dN)
-                        val diff = abs(((angle - hRad + PI) % (2 * PI)) - PI)
-                        if (diff < 1.0 && dist < bestDist) {
-                            bestDist = dist
-                            bestName = name
+                        // Heading difference between our heading and segment direction
+                        var diff = abs((segBearing - bearing + 540.0) % 360.0 - 180.0)
+                        if (diff > 180.0) diff = 360.0 - diff
+                        // Cross street preferred: roughly perpendicular (45°–135° difference)
+                        val perpDiff = abs(90.0 - min(diff, 180.0 - diff))
+
+                        // Lower score = better: nearest segment aligned near perpendicular
+                        val score = dist + perpDiff * 2.0
+                        if (dist < bestDist || (score < bestDist + 20.0 && perpDiff < bestAngleDiff)) {
+                            if (score < bestDist + 40.0) {
+                                bestDist = dist
+                                bestAngleDiff = perpDiff
+                                bestName = name
+                            }
                         }
                     }
                 }
 
                 if (bestName != null) {
-                    val speakNow = bestName != lastSpokenCross && System.currentTimeMillis() - lastSpokenTimeMs > 4000
+                    val nowMs = System.currentTimeMillis()
+                    val speakNow = bestName != lastSpokenCross && nowMs - lastSpokenTimeMs > 4000
+                    val newDisplay = "$bestName (${bestDist.toInt()} m)"
                     mainHandler.post {
-                        crossStreetView.text = "CROSS STREET: $bestName (${bestDist.toInt()} m)"
-                        if (speakNow) {
+                        if (newDisplay != lastDisplayedCross) {
+                            lastDisplayedCross = newDisplay
+                            crossStreetView.text = "CROSS STREET: $newDisplay"
+                        }
+                        if (speakNow && ttsReady) {
+                            val r = tts?.speak("Approaching $bestName", TextToSpeech.QUEUE_FLUSH, null, "cross")
                             lastSpokenCross = bestName
-                            lastSpokenTimeMs = System.currentTimeMillis()
-                            tts?.speak("Approaching $bestName", TextToSpeech.QUEUE_FLUSH, null, "cross")
+                            lastSpokenTimeMs = nowMs
                         }
                     }
                 }
@@ -648,8 +553,7 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun startLocationUpdates() {
         val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000L)
-            .setMinUpdateIntervalMillis(500L)
-            .build()
+            .setMinUpdateIntervalMillis(500L).build()
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
             fusedClient.requestLocationUpdates(request, locationCallback, Looper.getMainLooper())
         }
@@ -675,8 +579,5 @@ class MainActivity : Activity(), SensorEventListener {
         try { glyphServer?.close() } catch (_: Exception) {}
         dbExecutor.shutdownNow()
     }
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        mapView.onSaveInstanceState(outState)
-    }
+    override fun onSaveInstanceState(outState: Bundle) { super.onSaveInstanceState(outState); mapView.onSaveInstanceState(outState) }
 }
