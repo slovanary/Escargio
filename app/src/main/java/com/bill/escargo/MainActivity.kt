@@ -63,21 +63,20 @@ class MainActivity : Activity(), SensorEventListener {
     private var anchorLon = -71.49
     private var distanceMeters = 0.0
 
-    // EKF state: [north_m, east_m, v_fwd, heading_rad, gyro_bias]
-    private val x = DoubleArray(5)
-    private val P = Array(5) { DoubleArray(5) }
+    // 6-state EKF: [north_m, east_m, v_fwd, heading_rad, gyro_bias, accel_bias_fwd]
+    private val x = DoubleArray(6)
+    private val P = Array(6) { DoubleArray(6) }
     private var lastImuTimeNs = 0L
-    private var lastGpsTimeMs = 0L
     private var stableFixCount = 0
     private var imuOnlyMode = false
     private var stillFrames = 0
 
-    // Rotation matrix from rotation vector
     private val rotationMatrix = FloatArray(9)
     private var hasRotation = false
     private var lastGyroZ = 0.0
+    private var smoothedAFwd = 0.0
 
-    // Camera flow hooks (populated later when camera is re-added)
+    // Camera hooks
     private var visualSpeedMps = 0.0
     private var visualYawRate = 0.0
     private var visualValidFrames = 0
@@ -94,11 +93,11 @@ class MainActivity : Activity(), SensorEventListener {
         super.onCreate(savedInstanceState)
         MapLibre.getInstance(this)
 
-        // Initialize EKF covariance
-        for (i in 0 until 5) P[i][i] = 1.0
-        P[2][2] = 1.0     // speed uncertainty
-        P[3][3] = 0.05    // heading uncertainty
-        P[4][4] = 0.001   // gyro bias uncertainty
+        for (i in 0 until 6) P[i][i] = 1.0
+        P[2][2] = 1.0
+        P[3][3] = 0.05
+        P[4][4] = 0.001
+        P[5][5] = 0.01
 
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) tts?.language = Locale.US
@@ -108,14 +107,15 @@ class MainActivity : Activity(), SensorEventListener {
             override fun onLocationResult(result: LocationResult) {
                 if (imuOnlyMode) return
                 val loc = result.lastLocation ?: return
-                val point = LatLng(loc.latitude, loc.longitude)
+
                 val gpsSpeed = loc.speed.toDouble()
                 val gpsBearingRad = if (loc.hasBearing()) Math.toRadians(loc.bearing.toDouble()) else x[3]
 
                 if (firstFix) {
                     anchorLat = loc.latitude
                     anchorLon = loc.longitude
-                    x[0] = 0.0; x[1] = 0.0
+                    x[0] = 0.0
+                    x[1] = 0.0
                     x[2] = gpsSpeed
                     x[3] = gpsBearingRad
                     firstFix = false
@@ -125,31 +125,31 @@ class MainActivity : Activity(), SensorEventListener {
                 val measNorth = (loc.latitude - anchorLat) * 111320.0
                 val measEast = (loc.longitude - anchorLon) * 111320.0 * cosAnchorLat
 
-                val posVar = max(loc.accuracy * loc.accuracy, 25.0)
+                val accD = loc.accuracy.toDouble()
+                val posVar = max(accD * accD, 25.0)
                 gpsUpdate(measNorth, measEast, posVar)
                 if (loc.hasSpeed()) gpsSpeedUpdate(gpsSpeed, 0.5 * 0.5)
-                if (loc.hasBearing() && gpsSpeed * 3.6 > 5.0) gpsHeadingUpdate(gpsBearingRad, Math.toRadians(8.0).pow(2))
+                if (loc.hasBearing() && gpsSpeed * 3.6 > 5.0) {
+                    gpsHeadingUpdate(gpsBearingRad, Math.toRadians(8.0).pow(2))
+                }
 
-                lastGpsTimeMs = System.currentTimeMillis()
-
-                // Render from filter state
                 val lat = anchorLat + x[0] / 111320.0
                 val lon = anchorLon + x[1] / (111320.0 * max(cosAnchorLat, 0.2))
-                updateUserArrow(lat, lon, Math.toDegrees(x[3]))
-                scheduleCrossStreetCheck(lat, lon, Math.toDegrees(x[3]))
+                updateUserArrow(lat, lon, (Math.toDegrees(x[3]) + 360.0) % 360.0)
+                scheduleCrossStreetCheck(lat, lon, (Math.toDegrees(x[3]) + 360.0) % 360.0)
 
                 val map = mapLibreMap
                 if (map != null) {
                     val builder = CameraPosition.Builder().target(LatLng(lat, lon))
                     if (headingUpMode && x[2] * 3.6 > 5.0) {
-                        builder.bearing(Math.toDegrees(x[3]))
+                        builder.bearing((Math.toDegrees(x[3]) + 360.0) % 360.0)
                     }
                     map.cameraPosition = builder.build()
                 }
 
                 statusView.text = String.format(
                     Locale.US,
-                    "GPS: %.6f, %.6f\nEKF LAT: %.6f LON: %.6f\nSPD: %.1f km/h HDG: %.1f°\nDIST: %.0f m",
+                    "GPS: %.6f, %.6f\nEKF: %.6f, %.6f\nSPD: %.1f km/h HDG: %.1f°\nDIST: %.0f m",
                     loc.latitude, loc.longitude,
                     lat, lon, x[2] * 3.6, (Math.toDegrees(x[3]) + 360.0) % 360.0, distanceMeters
                 )
@@ -190,7 +190,7 @@ class MainActivity : Activity(), SensorEventListener {
         overlay.addView(crossStreetView)
 
         diagView = TextView(this).apply {
-            text = "EKF ready"
+            text = "EKF6 ready"
             textSize = 10f
             setTextColor(Color.CYAN)
             setPadding(16, 0, 16, 12)
@@ -212,50 +212,50 @@ class MainActivity : Activity(), SensorEventListener {
         if (needed.isNotEmpty()) requestPermissions(needed.toTypedArray(), 1001) else startAll()
     }
 
-    // ---------------- EKF Core ----------------
-    private fun predict(dt: Double, aFwd: Double, gyroZ: Double) {
+    // ---------------- 6-state EKF ----------------
+    private fun predict(dt: Double, aFwdRaw: Double, gyroZ: Double) {
         val v = x[2]
         val h = x[3]
-        val bias = x[4]
+        val gyroBias = x[4]
+        val accelBias = x[5]
 
-        // State transition
+        val aFwd = aFwdRaw - accelBias
+
         x[0] += v * cos(h) * dt
         x[1] += v * sin(h) * dt
         x[2] = max(0.0, v + aFwd * dt)
-        x[3] = (h + (gyroZ - bias) * dt + 2 * PI) % (2 * PI)
-        // x[4] unchanged
+        x[3] = (h + (gyroZ - gyroBias) * dt + 2 * PI) % (2 * PI)
 
-        // Linearize F
-        val F = Array(5) { DoubleArray(5) }
-        for (i in 0 until 5) F[i][i] = 1.0
+        val F = Array(6) { DoubleArray(6) }
+        for (i in 0 until 6) F[i][i] = 1.0
         F[0][2] = cos(h) * dt
         F[0][3] = -v * sin(h) * dt
         F[1][2] = sin(h) * dt
         F[1][3] = v * cos(h) * dt
+        F[2][5] = -dt
         F[3][4] = -dt
 
-        // Process noise Q
-        val Q = Array(5) { DoubleArray(5) }
+        val Q = Array(6) { DoubleArray(6) }
         Q[0][0] = 0.05 * dt
         Q[1][1] = 0.05 * dt
         Q[2][2] = 0.5 * dt
         Q[3][3] = 0.01 * dt
         Q[4][4] = 0.0001 * dt
+        Q[5][5] = 0.0004 * dt
 
-        // P = F P F^T + Q
-        val FP = Array(5) { DoubleArray(5) }
-        for (i in 0 until 5) for (j in 0 until 5) {
+        val FP = Array(6) { DoubleArray(6) }
+        for (i in 0 until 6) for (j in 0 until 6) {
             var s = 0.0
-            for (k in 0 until 5) s += F[i][k] * P[k][j]
+            for (k in 0 until 6) s += F[i][k] * P[k][j]
             FP[i][j] = s
         }
-        val FPFt = Array(5) { DoubleArray(5) }
-        for (i in 0 until 5) for (j in 0 until 5) {
+        val FPFt = Array(6) { DoubleArray(6) }
+        for (i in 0 until 6) for (j in 0 until 6) {
             var s = 0.0
-            for (k in 0 until 5) s += FP[i][k] * F[j][k]
+            for (k in 0 until 6) s += FP[i][k] * F[j][k]
             FPFt[i][j] = s
         }
-        for (i in 0 until 5) for (j in 0 until 5) P[i][j] = FPFt[i][j] + Q[i][j]
+        for (i in 0 until 6) for (j in 0 until 6) P[i][j] = FPFt[i][j] + Q[i][j]
     }
 
     private fun gpsUpdate(measN: Double, measE: Double, posVar: Double) {
@@ -263,21 +263,16 @@ class MainActivity : Activity(), SensorEventListener {
         updateScalar(1, measE, posVar)
     }
 
-    private fun gpsSpeedUpdate(v: Double, r: Double) {
-        updateScalar(2, v, r)
-    }
+    private fun gpsSpeedUpdate(v: Double, r: Double) = updateScalar(2, v, r)
 
     private fun gpsHeadingUpdate(h: Double, r: Double) {
-        // Angle wrap around measurement
         var diff = h - x[3]
         while (diff > PI) diff -= 2 * PI
         while (diff < -PI) diff += 2 * PI
         updateScalar(3, x[3] + diff, r)
     }
 
-    private fun zuptUpdate() {
-        updateScalar(2, 0.0, 0.05 * 0.05)
-    }
+    private fun zuptUpdate() = updateScalar(2, 0.0, 0.05 * 0.05)
 
     private fun visualUpdate() {
         if (visualValidFrames > 3) {
@@ -289,18 +284,20 @@ class MainActivity : Activity(), SensorEventListener {
         val y = z - x[idx]
         val s = P[idx][idx] + r
         if (s <= 1e-9) return
-        val K = DoubleArray(5) { P[it][idx] / s }
-        for (i in 0 until 5) x[i] += K[i] * y
-        // Joseph-form-ish covariance update for stability
-        val IminusKH = Array(5) { DoubleArray(5) }
-        for (i in 0 until 5) for (j in 0 until 5) IminusKH[i][j] = (if (i == j) 1.0 else 0.0) - K[i] * (if (j == idx) 1.0 else 0.0)
-        val newP = Array(5) { DoubleArray(5) }
-        for (i in 0 until 5) for (j in 0 until 5) {
+        val K = DoubleArray(6) { P[it][idx] / s }
+        for (i in 0 until 6) x[i] += K[i] * y
+
+        val IminusKH = Array(6) { DoubleArray(6) }
+        for (i in 0 until 6) for (j in 0 until 6) {
+            IminusKH[i][j] = (if (i == j) 1.0 else 0.0) - K[i] * (if (j == idx) 1.0 else 0.0)
+        }
+        val newP = Array(6) { DoubleArray(6) }
+        for (i in 0 until 6) for (j in 0 until 6) {
             var s2 = 0.0
-            for (k in 0 until 5) s2 += IminusKH[i][k] * P[k][j]
+            for (k in 0 until 6) s2 += IminusKH[i][k] * P[k][j]
             newP[i][j] = s2
         }
-        for (i in 0 until 5) for (j in 0 until 5) P[i][j] = newP[i][j]
+        for (i in 0 until 6) for (j in 0 until 6) P[i][j] = newP[i][j]
     }
 
     // ---------------- Sensors ----------------
@@ -313,13 +310,13 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun startImu() {
         sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
         }
         sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
         }
         sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
         }
     }
 
@@ -334,55 +331,57 @@ class MainActivity : Activity(), SensorEventListener {
             }
             Sensor.TYPE_LINEAR_ACCELERATION -> {
                 val nowNs = event.timestamp
-                val dt = if (lastImuTimeNs == 0L) 0.02 else (nowNs - lastImuTimeNs) / 1e9
+                val dt = if (lastImuTimeNs == 0L) 0.06 else (nowNs - lastImuTimeNs) / 1e9
                 lastImuTimeNs = nowNs
-                if (dt <= 0.0 || dt > 0.2) return
+                if (dt <= 0.0 || dt > 0.3) return
 
                 val ax = event.values[0].toDouble()
                 val ay = event.values[1].toDouble()
                 val az = event.values[2].toDouble()
 
-                // Project phone accel onto forward axis
                 val hRad = x[3]
                 val wx = rotationMatrix[0] * ax + rotationMatrix[1] * ay + rotationMatrix[2] * az
                 val wy = rotationMatrix[3] * ax + rotationMatrix[4] * ay + rotationMatrix[5] * az
                 val aFwd = wx * sin(hRad) + wy * cos(hRad)
 
-                predict(dt, aFwd, lastGyroZ)
+                // Low-pass + deadband
+                smoothedAFwd = 0.8 * smoothedAFwd + 0.2 * aFwd
+                val aFwdFiltered = if (abs(smoothedAFwd) < 0.12) 0.0 else smoothedAFwd
 
-                // ZUPT detection
+                predict(dt, aFwdFiltered, lastGyroZ)
+
                 if (abs(aFwd) < 0.15 && abs(x[2]) < 0.3) {
                     stillFrames++
-                    if (stillFrames > 25) zuptUpdate()
+                    if (stillFrames > 15) zuptUpdate()
                 } else {
                     stillFrames = 0
                 }
 
                 if (imuOnlyMode) {
-                    visualUpdate() // no-op until camera hooked
+                    visualUpdate()
 
                     val cosAnchor = cos(Math.toRadians(anchorLat))
                     val lat = anchorLat + x[0] / 111320.0
                     val lon = anchorLon + x[1] / (111320.0 * max(cosAnchor, 0.2))
                     distanceMeters += x[2] * dt
 
-                    updateUserArrow(lat, lon, Math.toDegrees(x[3]))
-                    scheduleCrossStreetCheck(lat, lon, Math.toDegrees(x[3]))
+                    val hdg = (Math.toDegrees(x[3]) + 360.0) % 360.0
+                    updateUserArrow(lat, lon, hdg)
+                    scheduleCrossStreetCheck(lat, lon, hdg)
 
                     val map = mapLibreMap
                     if (map != null) {
                         val builder = CameraPosition.Builder().target(LatLng(lat, lon))
                         if (headingUpMode && x[2] * 3.6 > 5.0) {
-                            builder.bearing((Math.toDegrees(x[3]) + 360.0) % 360.0)
+                            builder.bearing(hdg)
                         }
                         map.cameraPosition = builder.build()
                     }
 
                     statusView.text = String.format(
                         Locale.US,
-                        "EKF LAT: %.6f LON: %.6f\nSPD: %.1f km/h HDG: %.1f°\nBIAS: %.3f  DIST: %.0f m",
-                        lat, lon, x[2] * 3.6, (Math.toDegrees(x[3]) + 360.0) % 360.0,
-                        x[4], distanceMeters
+                        "EKF LAT: %.6f LON: %.6f\nSPD: %.1f km/h HDG: %.1f°\nGB: %.4f AB: %.4f\nDIST: %.0f m",
+                        lat, lon, x[2] * 3.6, hdg, x[4], x[5], distanceMeters
                     )
                 }
             }
@@ -391,7 +390,7 @@ class MainActivity : Activity(), SensorEventListener {
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
-    // ---------------- Map / overlays ----------------
+    // ---------------- Map / overlays / roads / glyphs ----------------
     private fun setupMap() {
         val mbtilesFile = File("/storage/emulated/0/osmdroid/new-hampshire.mbtiles")
         if (!mbtilesFile.exists()) return
@@ -580,7 +579,7 @@ class MainActivity : Activity(), SensorEventListener {
                     mainHandler.post { diagView.text = "roads.db missing" }
                 }
             } catch (e: Exception) {
-                mainHandler.post { diagView.text = "roads.db open error: ${e.message}" }
+                mainHandler.post { diagView.text = "roads.db error: ${e.message}" }
             }
         }
     }
