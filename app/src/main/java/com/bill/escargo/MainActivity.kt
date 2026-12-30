@@ -414,13 +414,22 @@ class MainActivity : Activity() {
                 val names = HashMap<Int, String>()
                 val lens = HashMap<Int, Double>()
 
-                db.rawQuery("SELECT id, a, b, name, len_m FROM edges", null).use { c ->
+                db.rawQuery("SELECT id, a, b, name, len_m, COALESCE(klass, '') FROM edges", null).use { c ->
                     while (c.moveToNext()) {
                         val id = c.getInt(0)
                         val a = c.getInt(1); val b = c.getInt(2)
                         if (!nodes.containsKey(a) || !nodes.containsKey(b)) continue
                         names[id] = c.getString(3) ?: ""
-                        lens[id] = c.getDouble(4)
+                        val len = c.getDouble(4)
+                        val klass = c.getString(5) ?: ""
+                        val classW = when (klass.lowercase()) {
+                            "motorway", "trunk", "primary" -> 1.0
+                            "secondary", "tertiary" -> 1.1
+                            "residential", "unclassified" -> 1.25
+                            "service", "track", "path" -> 1.6
+                            else -> 1.3
+                        }
+                        lens[id] = len * classW
                         adj.getOrPut(a) { mutableListOf() }.add(b to id)
                         adj.getOrPut(b) { mutableListOf() }.add(a to id)
                     }
