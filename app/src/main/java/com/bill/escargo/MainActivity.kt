@@ -114,7 +114,7 @@ class MainActivity : Activity() {
                 val loc = result.lastLocation ?: return
                 curLat = loc.latitude
                 curLon = loc.longitude
-                curSpeedKmh = loc.speed * 3.6f
+                curSpeedKmh = (loc.speed * 3.6f).toDouble()
                 curHeadingDeg = if (loc.hasBearing()) loc.bearing.toDouble() else curHeadingDeg
 
                 val hdg = (curHeadingDeg + 360.0) % 360.0
