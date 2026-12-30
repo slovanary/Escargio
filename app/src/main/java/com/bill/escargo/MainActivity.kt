@@ -23,6 +23,7 @@ import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
+import org.maplibre.android.maps.MapLibreMap.OnCameraMoveStartedListener
 import org.maplibre.android.maps.Style
 import org.maplibre.android.style.layers.CircleLayer
 import org.maplibre.android.style.layers.LineLayer
@@ -52,6 +53,8 @@ class MainActivity : Activity() {
     private var locationSource: GeoJsonSource? = null
     private var routeSource: GeoJsonSource? = null
     private var firstFix = true
+    private var followMode = true
+    private var centerButton: TextView? = null
     private var glyphServer: ServerSocket? = null
 
     private val fusedClient by lazy { LocationServices.getFusedLocationProviderClient(this) }
@@ -128,7 +131,7 @@ class MainActivity : Activity() {
                 }
 
                 val map = mapLibreMap
-                if (map != null) {
+                if (map != null && followMode) {
                     val builder = CameraPosition.Builder().target(LatLng(curLat, curLon))
                     if (firstFix) {
                         builder.zoom(14.0)
@@ -183,6 +186,28 @@ class MainActivity : Activity() {
             setPadding(16, 0, 16, 12)
         }
         overlay.addView(diagView)
+
+        val centerBtn = TextView(this).apply {
+            text = "CENTER"
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.argb(180, 30, 120, 255))
+            setPadding(24, 16, 24, 16)
+            setOnClickListener {
+                followMode = true
+                text = "CENTER"
+                firstFix = true // re-zoom to user
+            }
+        }
+        centerButton = centerBtn
+        root.addView(centerBtn, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = android.view.Gravity.BOTTOM or android.view.Gravity.END
+            bottomMargin = 80
+            marginEnd = 24
+        })
 
         root.addView(overlay, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT
@@ -251,6 +276,12 @@ class MainActivity : Activity() {
 
         mapView.getMapAsync { map: MapLibreMap ->
             mapLibreMap = map
+            map.addOnCameraMoveStartedListener(OnCameraMoveStartedListener { reason ->
+                if (reason == OnCameraMoveStartedListener.REASON_GESTURE) {
+                    followMode = false
+                    mainHandler.post { centerButton?.text = "CENTER (free)" }
+                }
+            })
             map.addOnMapLongClickListener { latLng ->
                 try {
                     startRoutingTo(latLng.latitude, latLng.longitude)
