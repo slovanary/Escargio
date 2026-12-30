@@ -76,6 +76,8 @@ class MainActivity : Activity() {
 
     // Current route
     private var routeNodes = IntArray(0)
+    private var routeLat = DoubleArray(0)
+    private var routeLon = DoubleArray(0)
     private var routeNodeIdx = 0          // nearest route node to current position
     private var routeActive = false
     private var lastTurnAnnouncedNode = -1
@@ -443,6 +445,13 @@ class MainActivity : Activity() {
                 path.reverse()
 
                 routeNodes = path.toIntArray()
+                routeLat = DoubleArray(path.size)
+                routeLon = DoubleArray(path.size)
+                for (i in path.indices) {
+                    val (la, lo) = nodes[path[i]]!!
+                    routeLat[i] = la
+                    routeLon[i] = lo
+                }
                 routeNodeIdx = 0
                 routeActive = true
                 arrivedAnnounced = false
@@ -455,8 +464,12 @@ class MainActivity : Activity() {
                 }
                 val line = LineString.fromLngLats(lls)
                 mainHandler.post {
-                    routeSource?.setGeoJson(Feature.fromGeometry(line))
-                    instructionView.text = "ROUTE: ${path.size} nodes"
+                    try {
+                        routeSource?.setGeoJson(Feature.fromGeometry(line))
+                        instructionView.text = "ROUTE: ${path.size} nodes"
+                    } catch (t: Throwable) {
+                        instructionView.text = "ROUTE err: ${t.message}"
+                    }
                 }
             } catch (t: Throwable) {
                 mainHandler.post { instructionView.text = "ROUTE error: ${t.message}" }
@@ -494,14 +507,12 @@ class MainActivity : Activity() {
     private fun updateTurnCallouts(lat: Double, lon: Double) {
         if (!routeActive || routeNodes.isEmpty()) return
 
-        // Find nearest route node index around current position
         var bestIdx = routeNodeIdx
         var bestDist = Double.MAX_VALUE
         val start = max(0, routeNodeIdx - 2)
         val end = min(routeNodes.size - 1, routeNodeIdx + 15)
         for (i in start..end) {
-            val nId = routeNodes[i]
-            val d = haversineM(lat, lon, nodeLat[nId], nodeLon[nId])
+            val d = haversineM(lat, lon, routeLat[i], routeLon[i])
             if (d < bestDist) { bestDist = d; bestIdx = i }
         }
         routeNodeIdx = bestIdx
@@ -518,22 +529,15 @@ class MainActivity : Activity() {
             return
         }
 
-        // Find next turn: scan forward for first edge where direction changes > 30°
         val nextIdx = bestIdx + 1
         if (nextIdx >= routeNodes.size) return
 
-        // Compute bearing of current segment and next segments
-        val p0 = routeNodes[bestIdx]
-        val p1 = routeNodes[nextIdx]
-        val b0 = bearingDeg(nodeLat[p0], nodeLon[p0], nodeLat[p1], nodeLon[p1])
+        val b0 = bearingDeg(routeLat[bestIdx], routeLon[bestIdx], routeLat[nextIdx], routeLon[nextIdx])
 
         var turnIdx = -1
         var turnKind = ""
-        var turnBearing = b0
-
         for (i in nextIdx until routeNodes.size - 1) {
-            val a = routeNodes[i]; val b = routeNodes[i + 1]
-            val br = bearingDeg(nodeLat[a], nodeLon[a], nodeLat[b], nodeLon[b])
+            val br = bearingDeg(routeLat[i], routeLon[i], routeLat[i + 1], routeLon[i + 1])
             val diff = angleDiff(br, b0)
             if (abs(diff) > 30.0) {
                 turnIdx = i
@@ -542,39 +546,48 @@ class MainActivity : Activity() {
                     abs(diff) < 135.0 -> if (diff > 0) "right" else "left"
                     else -> "U-turn"
                 }
-                turnBearing = br
                 break
             }
         }
 
         if (turnIdx == -1) return
 
-        val tn = routeNodes[turnIdx]
-        val distToTurn = haversineM(lat, lon, nodeLat[tn], nodeLon[tn])
-        val turnStreet = edgeName[adjEdge[adjStart[tn]]] // name of outgoing edge from turn node
+        val distToTurn = haversineM(lat, lon, routeLat[turnIdx], routeLon[turnIdx])
+        val turnStreet = routeStreetName(turnIdx)
+        val key = "${turnIdx}_${turnKind}"
+        val now = System.currentTimeMillis()
 
-        val key = "${tn}_${turnKind}"
         if (distToTurn < 25.0 && key != lastTurnAnnouncedKind) {
-            lastTurnAnnouncedNode = tn
+            lastTurnAnnouncedNode = turnIdx
             lastTurnAnnouncedKind = key
-            lastTurnAnnouncedAtMs = System.currentTimeMillis()
+            lastTurnAnnouncedAtMs = now
             val msg = "$turnKind now onto $turnStreet"
             mainHandler.post {
                 instructionView.text = "INSTRUCTION: $msg"
                 if (ttsReady) tts?.speak(msg, TextToSpeech.QUEUE_FLUSH, null, "turn")
             }
-        } else if (distToTurn in 25.0..220.0 && key != lastTurnAnnouncedKind) {
-            if (System.currentTimeMillis() - lastTurnAnnouncedAtMs > 6000) {
-                lastTurnAnnouncedNode = tn
-                lastTurnAnnouncedKind = key
-                lastTurnAnnouncedAtMs = System.currentTimeMillis()
-                val msg = "In ${(distToTurn / 10).toInt() * 10} meters, $turnKind onto $turnStreet"
-                mainHandler.post {
-                    instructionView.text = "INSTRUCTION: $msg"
-                    if (ttsReady) tts?.speak(msg, TextToSpeech.QUEUE_FLUSH, null, "turn")
-                }
+        } else if (distToTurn in 25.0..220.0 && key != lastTurnAnnouncedKind && now - lastTurnAnnouncedAtMs > 6000) {
+            lastTurnAnnouncedNode = turnIdx
+            lastTurnAnnouncedKind = key
+            lastTurnAnnouncedAtMs = now
+            val msg = "In ${(distToTurn / 10).toInt() * 10} meters, $turnKind onto $turnStreet"
+            mainHandler.post {
+                instructionView.text = "INSTRUCTION: $msg"
+                if (ttsReady) tts?.speak(msg, TextToSpeech.QUEUE_FLUSH, null, "turn")
             }
         }
+    }
+
+    private fun routeStreetName(idx: Int): String {
+        return try {
+            val db = graphDb ?: return "the next street"
+            if (idx + 1 >= routeNodes.size) return "your destination"
+            val a = routeNodes[idx]; val b = routeNodes[idx + 1]
+            db.rawQuery("SELECT name FROM edges WHERE (a=? AND b=?) OR (a=? AND b=?) LIMIT 1",
+                arrayOf(a.toString(), b.toString(), b.toString(), a.toString())).use { c ->
+                if (c.moveToFirst()) c.getString(0) ?: "the next street" else "the next street"
+            }
+        } catch (_: Throwable) { "the next street" }
     }
 
     private fun bearingDeg(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
