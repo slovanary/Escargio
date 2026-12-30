@@ -269,7 +269,16 @@ class MainActivity : Activity() {
             { "id": "background", "type": "background", "paint": { "background-color": "#f8f4f0" } },
             { "id": "water", "type": "fill", "source": "openmaptiles", "source-layer": "water", "paint": { "fill-color": "#a0c8f0" } },
             { "id": "building", "type": "fill", "source": "openmaptiles", "source-layer": "building", "paint": { "fill-color": "#e6e2dd" } },
-            { "id": "transportation", "type": "line", "source": "openmaptiles", "source-layer": "transportation", "paint": { "line-color": "#ffffff", "line-width": 3 } }
+            { "id": "transportation", "type": "line", "source": "openmaptiles", "source-layer": "transportation", "paint": { "line-color": "#ffffff", "line-width": 3 } },
+            { "id": "transportation_name", "type": "symbol", "source": "openmaptiles", "source-layer": "transportation_name",
+              "layout": { "text-field": "{name}", "text-font": ["NotoSansRegular"], "text-size": 12, "symbol-placement": "line" },
+              "paint": { "text-color": "#333333", "text-halo-color": "#ffffff", "text-halo-width": 1 } },
+            { "id": "place", "type": "symbol", "source": "openmaptiles", "source-layer": "place",
+              "layout": { "text-field": "{name}", "text-font": ["NotoSansRegular"], "text-size": 14 },
+              "paint": { "text-color": "#222222", "text-halo-color": "#ffffff", "text-halo-width": 1 } },
+            { "id": "poi", "type": "symbol", "source": "openmaptiles", "source-layer": "poi",
+              "layout": { "text-field": "{name}", "text-font": ["NotoSansRegular"], "text-size": 11 },
+              "paint": { "text-color": "#666666" } }
           ]
         }
         """.trimIndent()
@@ -320,12 +329,14 @@ class MainActivity : Activity() {
         try {
             val src = GeoJsonSource("route-source", FeatureCollection.fromFeatures(emptyArray()))
             style.addSource(src); routeSource = src
-            style.addLayer(LineLayer("route-line", "route-source").withProperties(
+            val routeLayer = LineLayer("route-line", "route-source").withProperties(
                 PropertyFactory.lineColor(Color.parseColor("#1E78FF")),
                 PropertyFactory.lineWidth(5f),
                 PropertyFactory.lineCap("round"),
                 PropertyFactory.lineJoin("round")
-            ))
+            )
+            try { style.addLayerBelow(routeLayer, "transportation_name") }
+            catch (_: Exception) { style.addLayer(routeLayer) }
         } catch (_: Exception) {}
     }
 
