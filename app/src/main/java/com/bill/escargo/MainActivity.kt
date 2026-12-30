@@ -277,7 +277,7 @@ class MainActivity : Activity() {
         mapView.getMapAsync { map: MapLibreMap ->
             mapLibreMap = map
             map.addOnCameraMoveStartedListener(OnCameraMoveStartedListener { reason ->
-                if (reason == OnCameraMoveStartedListener.REASON_GESTURE) {
+                if (reason == OnCameraMoveStartedListener.REASON_API_GESTURE) {
                     followMode = false
                     mainHandler.post { centerButton?.text = "CENTER (free)" }
                 }
