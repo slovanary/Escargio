@@ -271,13 +271,16 @@ class MainActivity : Activity() {
             { "id": "building", "type": "fill", "source": "openmaptiles", "source-layer": "building", "paint": { "fill-color": "#e6e2dd" } },
             { "id": "transportation", "type": "line", "source": "openmaptiles", "source-layer": "transportation", "paint": { "line-color": "#ffffff", "line-width": 3 } },
             { "id": "transportation_name", "type": "symbol", "source": "openmaptiles", "source-layer": "transportation_name",
-              "layout": { "text-field": "{name}", "text-font": ["NotoSansRegular"], "text-size": 12, "symbol-placement": "line" },
+              "layout": { "text-field": "{name}", "text-font": ["NotoSansRegular"],
+                "text-size": ["interpolate", ["linear"], ["zoom"], 13, 10, 17, 14],
+                "symbol-placement": "line", "text-max-angle": 30 },
               "paint": { "text-color": "#333333", "text-halo-color": "#ffffff", "text-halo-width": 1 } },
             { "id": "place", "type": "symbol", "source": "openmaptiles", "source-layer": "place",
-              "layout": { "text-field": "{name}", "text-font": ["NotoSansRegular"], "text-size": 14 },
+              "layout": { "text-field": "{name}", "text-font": ["NotoSansRegular"],
+                "text-size": ["interpolate", ["linear"], ["zoom"], 10, 10, 14, 13] },
               "paint": { "text-color": "#222222", "text-halo-color": "#ffffff", "text-halo-width": 1 } },
             { "id": "poi", "type": "symbol", "source": "openmaptiles", "source-layer": "poi",
-              "layout": { "text-field": "{name}", "text-font": ["NotoSansRegular"], "text-size": 11 },
+              "layout": { "text-field": "{name}", "text-font": ["NotoSansRegular"], "text-size": 10 },
               "paint": { "text-color": "#666666" } }
           ]
         }
@@ -448,6 +451,7 @@ class MainActivity : Activity() {
 
                 // A*
                 val gScore = HashMap<Int, Double>()
+                val prevBear = HashMap<Int, Double>()
                 val fScore = HashMap<Int, Double>()
                 val came = HashMap<Int, Int>()
                 val closed = HashSet<Int>()
@@ -471,9 +475,23 @@ class MainActivity : Activity() {
 
                     adj[u]?.forEach { (v, eid) ->
                         if (closed.contains(v)) return@forEach
-                        val tentative = (gScore[u] ?: Double.MAX_VALUE) + (lens[eid] ?: 0.0)
+                        val (ula, ulo) = nodes[u] ?: return@forEach
+                        val (vla, vlo) = nodes[v] ?: return@forEach
+                        val br = bearingDeg(ula, ulo, vla, vlo)
+                        val prev = prevBear[u]
+                        val turnPenalty = if (prev == null) 0.0 else {
+                            val a = abs(angleDiff(br, prev))
+                            when {
+                                a < 20.0 -> 0.0
+                                a < 60.0 -> 15.0
+                                a < 140.0 -> 40.0
+                                else -> 200.0
+                            }
+                        }
+                        val tentative = (gScore[u] ?: Double.MAX_VALUE) + (lens[eid] ?: 0.0) + turnPenalty
                         if (tentative < (gScore[v] ?: Double.MAX_VALUE)) {
                             came[v] = u
+                            prevBear[v] = br
                             gScore[v] = tentative
                             fScore[v] = tentative + h(v)
                             open.add(v)
