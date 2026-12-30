@@ -249,6 +249,14 @@ class MainActivity : Activity() {
 
         mapView.getMapAsync { map: MapLibreMap ->
             mapLibreMap = map
+            map.addOnMapLongClickListener { latLng ->
+                try {
+                    startRoutingTo(latLng.latitude, latLng.longitude)
+                } catch (t: Throwable) {
+                    mainHandler.post { instructionView.text = "ROUTE error: ${t.message}" }
+                }
+                true
+            }
             val styleBuilder: Style.Builder = Style.Builder().fromJson(styleJson)
             map.setStyle(styleBuilder, object : Style.OnStyleLoaded {
                 override fun onStyleLoaded(style: Style) {
@@ -257,10 +265,7 @@ class MainActivity : Activity() {
                     map.cameraPosition = CameraPosition.Builder()
                         .target(LatLng(42.86, -71.49)).zoom(14.0).build()
 
-                    map.addOnMapLongClickListener { latLng ->
-                        startRoutingTo(latLng.latitude, latLng.longitude)
-                        true
-                    }
+                    
                 }
             })
         }
@@ -343,6 +348,7 @@ class MainActivity : Activity() {
     // ---------- ROUTING ----------
     private fun startRoutingTo(destLat: Double, destLon: Double) {
         routeExecutor.execute {
+          try {
             if (!graphLoaded) loadGraph()
             if (nodeLat.isEmpty()) return@execute
 
@@ -369,6 +375,9 @@ class MainActivity : Activity() {
                 routeSource?.setGeoJson(Feature.fromGeometry(line))
                 instructionView.text = "ROUTE: ${routeNodes.size} nodes"
             }
+          } catch (t: Throwable) {
+              mainHandler.post { instructionView.text = "ROUTE error: ${t.message}" }
+          }
         }
     }
 
