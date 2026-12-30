@@ -410,7 +410,7 @@ class MainActivity : Activity() {
                 }
 
                 // Load local subgraph around both endpoints
-                val margin = 0.08 // ~9 km
+                val margin = 0.15 // ~9 km
                 val minLat = min(curLat, destLat) - margin
                 val maxLat = max(curLat, destLat) + margin
                 val minLon = min(curLon, destLon) - margin
@@ -426,9 +426,10 @@ class MainActivity : Activity() {
 
                 val adj = HashMap<Int, MutableList<Pair<Int, Int>>>()
                 val names = HashMap<Int, String>()
+                val oneWays = HashMap<Int, Int>()
                 val lens = HashMap<Int, Double>()
 
-                db.rawQuery("SELECT id, a, b, name, len_m, COALESCE(klass, '') FROM edges", null).use { c ->
+                db.rawQuery("SELECT id, a, b, name, len_m, COALESCE(klass, ''), COALESCE(oneway,0) FROM edges", null).use { c ->
                     while (c.moveToNext()) {
                         val id = c.getInt(0)
                         val a = c.getInt(1); val b = c.getInt(2)
@@ -436,6 +437,7 @@ class MainActivity : Activity() {
                         names[id] = c.getString(3) ?: ""
                         val len = c.getDouble(4)
                         val klass = c.getString(5) ?: ""
+                        val ow = c.getInt(6)
                         val classW = when (klass.lowercase()) {
                             "motorway", "trunk", "primary" -> 1.0
                             "secondary", "tertiary" -> 1.1
@@ -444,6 +446,7 @@ class MainActivity : Activity() {
                             else -> 1.3
                         }
                         lens[id] = len * classW
+                        oneWays[id] = ow
                         adj.getOrPut(a) { mutableListOf() }.add(b to id)
                         adj.getOrPut(b) { mutableListOf() }.add(a to id)
                     }
@@ -475,6 +478,9 @@ class MainActivity : Activity() {
 
                     adj[u]?.forEach { (v, eid) ->
                         if (closed.contains(v)) return@forEach
+                        val ow = oneWays[eid] ?: 0
+                        if (ow == 1 && u > v) return@forEach
+                        if (ow == -1 && u < v) return@forEach
                         val (ula, ulo) = nodes[u] ?: return@forEach
                         val (vla, vlo) = nodes[v] ?: return@forEach
                         val br = bearingDeg(ula, ulo, vla, vlo)
