@@ -423,12 +423,14 @@ class MainActivity : Activity() {
                 val startNode = nearestNodeInBbox(db, curLat, curLon)
                 if (startNode < 0) { mainHandler.post { instructionView.text = "no nearby road" }; return@execute }
                 val seq = ArrayList<Int>(); seq.add(startNode)
+                val resolvedNames = ArrayList<String>()
                 var pLat = curLat; var pLon = curLon
                 for (raw in parts) {
                     val wp = geocodeStreet(roadsDb ?: db, raw, pLat, pLon)
                     if (wp == null) { mainHandler.post { instructionView.text = "not found: $raw" }; return@execute }
                     val n = nearestNodeInBbox(db, wp.first, wp.second)
                     if (n < 0) { mainHandler.post { instructionView.text = "no node: $raw" }; return@execute }
+                    resolvedNames.add(raw + "@" + String.format(Locale.US, "%.4f,%.4f", wp.first, wp.second))
                     seq.add(n); pLat = wp.first; pLon = wp.second
                 }
                 val full = ArrayList<Int>()
@@ -458,22 +460,63 @@ class MainActivity : Activity() {
         mainHandler.post {
             try {
                 routeSource?.setGeoJson(Feature.fromGeometry(line))
-                instructionView.text = "ROUTE: ${path.size} nodes"
+                instructionView.text = "ROUTE: ${path.size} nodes\nvia " + resolvedNames.joinToString(" > ")
             } catch (t: Throwable) { instructionView.text = "draw err: ${t.message}" }
         }
     }
 
     private fun geocodeStreet(db: SQLiteDatabase, term: String, refLat: Double, refLon: Double): Pair<Double, Double>? {
         val srcDb = roadsDb ?: db
-        val like = "%${term.replace("'", "''")}%"
-        var bestLat = 0.0; var bestLon = 0.0; var bestD = Double.MAX_VALUE; var found = false
-        srcDb.rawQuery("SELECT lat1,lon1,lat2,lon2 FROM roads WHERE name LIKE ? LIMIT 200", arrayOf(like)).use { c ->
+        val t = term.trim()
+        if (t.isEmpty()) return null
+
+        // Fetch candidate names (distinct) matching LIKE %term%
+        val like = "%${t.replace("'", "''")}%"
+        val names = HashSet<String>()
+        srcDb.rawQuery("SELECT DISTINCT name FROM roads WHERE name LIKE ? LIMIT 2000", arrayOf(like)).use { c ->
             while (c.moveToNext()) {
-                val la1 = c.getDouble(0); val lo1 = c.getDouble(1); val la2 = c.getDouble(2); val lo2 = c.getDouble(3)
-                val mla = (la1 + la2) / 2; val mlo = (lo1 + lo2) / 2
-                val dn = (mla - refLat) * 111320.0; val de = (mlo - refLon) * 111320.0 * cos(Math.toRadians(refLat))
-                val d = dn * dn + de * de
-                if (d < bestD) { bestD = d; bestLat = mla; bestLon = mlo; found = true }
+                val n = c.getString(0) ?: continue
+                names.add(n)
+            }
+        }
+        if (names.isEmpty()) return null
+
+        // Score each candidate name: exact=0, prefix=1, word-start=2, substring=3; tie-break by shorter name
+        fun rank(name: String): Int {
+            val ln = name.lowercase().trim()
+            val lt = t.lowercase()
+            if (ln == lt) return 0
+            if (ln.startsWith(lt)) return 1
+            // whole-word match
+            val re = Regex("(^|\\s)" + Regex.escape(lt) + "(\\s|$)")
+            if (re.containsMatchIn(ln)) return 2
+            return 3
+        }
+
+        val bestName = names.minWithOrNull(compareBy<String>({ rank(it) }, { it.length })) ?: return null
+
+        // Among segments with bestName, pick the one whose nearest point to (refLat,refLon) is closest
+        var bestLat = 0.0; var bestLon = 0.0; var bestD = Double.MAX_VALUE; var found = false
+        srcDb.rawQuery("SELECT lat1,lon1,lat2,lon2 FROM roads WHERE name = ? LIMIT 500", arrayOf(bestName)).use { c ->
+            val cosRef = cos(Math.toRadians(refLat))
+            while (c.moveToNext()) {
+                val la1 = c.getDouble(0); val lo1 = c.getDouble(1)
+                val la2 = c.getDouble(2); val lo2 = c.getDouble(3)
+                // project ref point onto segment in local meters
+                val ax = (lo1 - refLon) * 111320.0 * cosRef; val ay = (la1 - refLat) * 111320.0
+                val bx = (lo2 - refLon) * 111320.0 * cosRef; val by = (la2 - refLat) * 111320.0
+                val vx = bx - ax; val vy = by - ay
+                val len2 = vx * vx + vy * vy
+                val t2 = if (len2 < 1e-6) 0.0 else ((-ax * vx - ay * vy) / len2).coerceIn(0.0, 1.0)
+                val px = ax + vx * t2; val py = ay + vy * t2
+                val d = px * px + py * py
+                if (d < bestD) {
+                    bestD = d
+                    // convert projected point back to lat/lon
+                    val plat = refLat + py / 111320.0
+                    val plon = refLon + px / (111320.0 * max(cosRef, 0.2))
+                    bestLat = plat; bestLon = plon; found = true
+                }
             }
         }
         return if (found) bestLat to bestLon else null
