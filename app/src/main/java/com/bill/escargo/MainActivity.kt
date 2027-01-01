@@ -248,6 +248,20 @@ class MainActivity : Activity() {
 
         setContentView(root)
 
+        routeBtn = Button(this).apply {
+            text = "ROUTE"
+            textSize = 13f
+            setOnClickListener { openRouteDialog() }
+        }
+        root.addView(routeBtn, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = android.view.Gravity.TOP or android.view.Gravity.END
+            topMargin = 40
+            marginEnd = 24
+        })
+
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(
                 Manifest.permission.ACCESS_FINE_LOCATION,
@@ -761,6 +775,8 @@ class MainActivity : Activity() {
                             tts?.speak("Approaching $bestName", TextToSpeech.QUEUE_ADD, null, "cross")
                             lastSpokenCross = bestName
                             lastSpokenTimeMs = System.currentTimeMillis()
+                            calloutHistory.add(Triple(bestName, lat, lon))
+                            if (calloutHistory.size > 20) calloutHistory.removeAt(0)
                             calloutHistory.add(Triple(bestName, lat, lon))
                             if (calloutHistory.size > 20) calloutHistory.removeAt(0)
                             calloutHistory.add(Triple(bestName, lat, lon))
