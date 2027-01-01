@@ -57,6 +57,8 @@ class MainActivity : Activity() {
     private var mapLibreMap: MapLibreMap? = null
     private var locationSource: GeoJsonSource? = null
     private var routeSource: GeoJsonSource? = null
+    private var pendingDestLat: Double? = null
+    private var pendingDestLon: Double? = null
 
     private var followMode = true
     private var firstFix = true
@@ -297,7 +299,9 @@ class MainActivity : Activity() {
                 }
             })
             map.addOnMapLongClickListener { latLng ->
-                routeTo(latLng.latitude, latLng.longitude)
+                pendingDestLat = latLng.latitude
+                pendingDestLon = latLng.longitude
+                openRouteDialog()
                 true
             }
             val styleBuilder: Style.Builder = Style.Builder().fromJson(styleJson)
@@ -418,6 +422,15 @@ class MainActivity : Activity() {
             hint = "Destination street"
             textSize = 13f
         }
+
+        // If long-press pendingDest set, prefill Destination with nearest road name (or lat,lon)
+        val pdLat = pendingDestLat; val pdLon = pendingDestLon
+        if (pdLat != null && pdLon != null) {
+            val name = reverseGeocodeRoadName(pdLat, pdLon)
+            if (name != null && name.isNotBlank()) destEdit.setText(name)
+            else destEdit.setText(String.format(Locale.US, "%.5f,%.5f", pdLat, pdLon))
+        }
+
         ll.addView(startEdit)
         ll.addView(viaEdit)
         ll.addView(destEdit)
@@ -426,27 +439,54 @@ class MainActivity : Activity() {
             .setTitle("Plan route")
             .setView(ll)
             .setPositiveButton("GO") { _, _ ->
-                instructionView.text = "GO tapped"
                 val startStr = startEdit.text.toString().trim()
                 val viaStr = viaEdit.text.toString().trim()
                 val destStr = destEdit.text.toString().trim()
 
-                val startPt: Pair<Double, Double>? = if (startStr.isBlank()) {
-                    curLat to curLon
-                } else {
-                    parseLatLon(startStr)
-                }
+                val startPt: Pair<Double, Double>? = if (startStr.isBlank()) curLat to curLon else parseLatLon(startStr)
                 if (startPt == null) { instructionView.text = "bad start coords"; return@setPositiveButton }
-                if (destStr.isBlank()) { instructionView.text = "missing destination"; return@setPositiveButton }
+
+                // Destination: either lat,lon or a street name
+                val destPt: Pair<Double, Double>? = parseLatLon(destStr)
+                val destName = if (destPt == null) destStr else null
 
                 val vias = if (viaStr.isBlank()) emptyList()
                 else viaStr.split(Regex("[,;]|->|\\s+via\\s+", RegexOption.IGNORE_CASE))
                     .map { it.trim() }.filter { it.isNotEmpty() }
 
-                routeWithStartAndDest(startPt, vias, destStr)
+                if (destPt != null) {
+                    // destination given as lat,lon
+                    routeWithStartAndDest(startPt, vias, destPt)
+                } else {
+                    if (destStr.isBlank()) { instructionView.text = "missing destination"; return@setPositiveButton }
+                    routeWithStartAndDest(startPt, vias, destStr)
+                }
+
+                pendingDestLat = null; pendingDestLon = null
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun reverseGeocodeRoadName(lat: Double, lon: Double): String? {
+        val db = roadsDb ?: return null
+        val cosLat = cos(Math.toRadians(lat))
+        var bestName: String? = null; var bestD = Double.MAX_VALUE
+        try {
+            db.rawQuery("SELECT name, lat1, lon1, lat2, lon2 FROM roads WHERE minlat < ? AND maxlat > ? AND minlon < ? AND maxlon > ? LIMIT 30",
+                arrayOf((lat+0.002).toString(), (lat-0.002).toString(), (lon+0.002).toString(), (lon-0.002).toString())).use { c ->
+                while (c.moveToNext()) {
+                    val name = c.getString(0)
+                    val la1 = c.getDouble(1); val lo1 = c.getDouble(2)
+                    val la2 = c.getDouble(3); val lo2 = c.getDouble(4)
+                    val mla = (la1+la2)/2; val mlo = (lo1+lo2)/2
+                    val dn = (mla-lat)*111320.0; val de = (mlo-lon)*111320.0*cosLat
+                    val d = dn*dn+de*de
+                    if (d < bestD) { bestD = d; bestName = name }
+                }
+            }
+        } catch (_: Exception) {}
+        return bestName
     }
 
     private fun parseLatLon(s: String): Pair<Double, Double>? {
@@ -492,6 +532,41 @@ class MainActivity : Activity() {
                     full.addAll(seg)
                 }
 
+                drawRoute(db, full)
+            } catch (t: Throwable) { mainHandler.post { instructionView.text = "route err: ${t.message}" } }
+        }
+    }
+
+    
+    private fun routeWithStartAndDest(startPt: Pair<Double, Double>, vias: List<String>, destPt: Pair<Double, Double>) {
+        routeExecutor.execute {
+            routeActive = false
+            mainHandler.post { try { routeSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray())) } catch (_: Exception) {} }
+            val db = graphDb ?: run { mainHandler.post { instructionView.text = "graphDb NULL" }; return@execute }
+            try {
+                val startNode = nearestNodeInBbox(db, startPt.first, startPt.second)
+                if (startNode < 0) { mainHandler.post { instructionView.text = "no road near start" }; return@execute }
+
+                val seq = ArrayList<Int>(); seq.add(startNode)
+                var pLat = startPt.first; var pLon = startPt.second
+                for (raw in vias) {
+                    val wp = geocodeStreet(db, raw, pLat, pLon)
+                    if (wp == null) { mainHandler.post { instructionView.text = "not found: $raw" }; return@execute }
+                    val n = nearestNodeInBbox(db, wp.first, wp.second)
+                    if (n < 0) { mainHandler.post { instructionView.text = "no node: $raw" }; return@execute }
+                    seq.add(n); pLat = wp.first; pLon = wp.second
+                }
+                val destNode = nearestNodeInBbox(db, destPt.first, destPt.second)
+                if (destNode < 0) { mainHandler.post { instructionView.text = "no node at dest" }; return@execute }
+                seq.add(destNode)
+
+                val full = ArrayList<Int>()
+                for (i in 0 until seq.size - 1) {
+                    val seg = computeRouteAStar(db, seq[i], seq[i+1])
+                    if (seg.isEmpty()) { mainHandler.post { instructionView.text = "no segment $i" }; return@execute }
+                    if (full.isNotEmpty()) full.removeAt(full.size - 1)
+                    full.addAll(seg)
+                }
                 drawRoute(db, full)
             } catch (t: Throwable) { mainHandler.post { instructionView.text = "route err: ${t.message}" } }
         }
