@@ -248,16 +248,7 @@ class MainActivity : Activity() {
 
         setContentView(root)
 
-        routeBtn = Button(this).apply {
-            text = "ROUTE"
-            textSize = 13f
-            setOnClickListener { openRouteDialog() }
-        }
-        root.addView(routeBtn, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT
-        ).apply {
-            gravity = android.view.Gravity.TOP or android.view.Gravity.END
+                    gravity = android.view.Gravity.TOP or android.view.Gravity.END
             topMargin = 40
             marginEnd = 24
         })
