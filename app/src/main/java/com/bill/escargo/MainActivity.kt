@@ -500,7 +500,7 @@ class MainActivity : Activity() {
             val db = graphDb ?: run { mainHandler.post { instructionView.text = "graphDb NULL" }; return@execute }
             try {
                 val startNode = nearestNodeInBbox(db, startPt.first, startPt.second)
-                if (startNode < 0) { mainHandler.post { instructionView.text = "no road near start" }; return@execute }
+                if (startNode < 0) { mainHandler.post { instructionView.text = "start node none" }; return@execute }
                 val seq = ArrayList<Int>(); seq.add(startNode)
                 var pLat = startPt.first; var pLon = startPt.second
                 for (raw in vias) {
@@ -516,7 +516,7 @@ class MainActivity : Activity() {
                 val full = ArrayList<Int>()
                 for (i in 0 until seq.size - 1) {
                     val seg = computeRouteAStar(db, seq[i], seq[i+1])
-                    if (seg.isEmpty()) { mainHandler.post { instructionView.text = "no segment $i" }; return@execute }
+                    if (seg.isEmpty()) { mainHandler.post { instructionView.text = "A* empty seg $i" }; return@execute }
                     if (full.isNotEmpty()) full.removeAt(full.size - 1)
                     full.addAll(seg)
                 }
@@ -562,7 +562,7 @@ class MainActivity : Activity() {
             val db = graphDb ?: run { mainHandler.post { instructionView.text = "graphDb NULL" }; return@execute }
             try {
                 val startNode = nearestNodeInBbox(db, startPt.first, startPt.second)
-                if (startNode < 0) { mainHandler.post { instructionView.text = "no road near start" }; return@execute }
+                if (startNode < 0) { mainHandler.post { instructionView.text = "start node none" }; return@execute }
 
                 val seq = ArrayList<Int>(); seq.add(startNode)
                 var pLat = startPt.first; var pLon = startPt.second
@@ -576,15 +576,15 @@ class MainActivity : Activity() {
                 }
 
                 val destWp = geocodeStreet(db, destStr, pLat, pLon)
-                if (destWp == null) { mainHandler.post { instructionView.text = "not found: $destStr" }; return@execute }
+                if (destWp == null) { mainHandler.post { instructionView.text = "geocode failed: $destStr" }; return@execute }
                 val destNode = nearestNodeInBbox(db, destWp.first, destWp.second)
-                if (destNode < 0) { mainHandler.post { instructionView.text = "no node: $destStr" }; return@execute }
+                if (destNode < 0) { mainHandler.post { instructionView.text = "dest node none" }; return@execute }
                 seq.add(destNode)
 
                 val full = ArrayList<Int>()
                 for (i in 0 until seq.size - 1) {
                     val seg = computeRouteAStar(db, seq[i], seq[i + 1])
-                    if (seg.isEmpty()) { mainHandler.post { instructionView.text = "no segment $i" }; return@execute }
+                    if (seg.isEmpty()) { mainHandler.post { instructionView.text = "A* empty seg $i" }; return@execute }
                     if (full.isNotEmpty()) full.removeAt(full.size - 1)
                     full.addAll(seg)
                 }
@@ -602,7 +602,7 @@ class MainActivity : Activity() {
             val db = graphDb ?: run { mainHandler.post { instructionView.text = "graphDb NULL" }; return@execute }
             try {
                 val startNode = nearestNodeInBbox(db, startPt.first, startPt.second)
-                if (startNode < 0) { mainHandler.post { instructionView.text = "no road near start" }; return@execute }
+                if (startNode < 0) { mainHandler.post { instructionView.text = "start node none" }; return@execute }
 
                 val seq = ArrayList<Int>(); seq.add(startNode)
                 var pLat = startPt.first; var pLon = startPt.second
@@ -620,7 +620,7 @@ class MainActivity : Activity() {
                 val full = ArrayList<Int>()
                 for (i in 0 until seq.size - 1) {
                     val seg = computeRouteAStar(db, seq[i], seq[i+1])
-                    if (seg.isEmpty()) { mainHandler.post { instructionView.text = "no segment $i" }; return@execute }
+                    if (seg.isEmpty()) { mainHandler.post { instructionView.text = "A* empty seg $i" }; return@execute }
                     if (full.isNotEmpty()) full.removeAt(full.size - 1)
                     full.addAll(seg)
                 }
