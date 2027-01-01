@@ -425,7 +425,7 @@ class MainActivity : Activity() {
                 val seq = ArrayList<Int>(); seq.add(startNode)
                 var pLat = curLat; var pLon = curLon
                 for (raw in parts) {
-                    val wp = geocodeStreet(db, raw, pLat, pLon)
+                    val wp = geocodeStreet(roadsDb ?: db, raw, pLat, pLon)
                     if (wp == null) { mainHandler.post { instructionView.text = "not found: $raw" }; return@execute }
                     val n = nearestNodeInBbox(db, wp.first, wp.second)
                     if (n < 0) { mainHandler.post { instructionView.text = "no node: $raw" }; return@execute }
@@ -464,9 +464,10 @@ class MainActivity : Activity() {
     }
 
     private fun geocodeStreet(db: SQLiteDatabase, term: String, refLat: Double, refLon: Double): Pair<Double, Double>? {
+        val srcDb = roadsDb ?: db
         val like = "%${term.replace("'", "''")}%"
         var bestLat = 0.0; var bestLon = 0.0; var bestD = Double.MAX_VALUE; var found = false
-        db.rawQuery("SELECT lat1,lon1,lat2,lon2 FROM roads WHERE name LIKE ? LIMIT 200", arrayOf(like)).use { c ->
+        srcDb.rawQuery("SELECT lat1,lon1,lat2,lon2 FROM roads WHERE name LIKE ? LIMIT 200", arrayOf(like)).use { c ->
             while (c.moveToNext()) {
                 val la1 = c.getDouble(0); val lo1 = c.getDouble(1); val la2 = c.getDouble(2); val lo2 = c.getDouble(3)
                 val mla = (la1 + la2) / 2; val mlo = (lo1 + lo2) / 2
