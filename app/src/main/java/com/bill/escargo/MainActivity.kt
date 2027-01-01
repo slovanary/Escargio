@@ -12,10 +12,13 @@ import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.widget.Button
 import android.widget.EditText
+import android.app.AlertDialog
+import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.text.InputType
+
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
@@ -103,6 +106,7 @@ class MainActivity : Activity() {
     private var lastSpokenCross: String? = null
     private var lastSpokenTimeMs = 0L
     private var lastQueryTimeMs = 0L
+    private val calloutHistory = mutableListOf<Triple<String, Double, Double>>()
 
     private lateinit var locationCallback: LocationCallback
 
@@ -190,6 +194,13 @@ class MainActivity : Activity() {
             setPadding(16, 0, 16, 12)
         }
         overlay.addView(diagView)
+
+        val routeBtn = Button(this).apply {
+            text = "ROUTE"
+            textSize = 13f
+            setOnClickListener { openRouteDialog() }
+        }
+        overlay.addView(routeBtn)
 
         val inputRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         routeEdit = EditText(this).apply {
@@ -750,6 +761,8 @@ class MainActivity : Activity() {
                             tts?.speak("Approaching $bestName", TextToSpeech.QUEUE_ADD, null, "cross")
                             lastSpokenCross = bestName
                             lastSpokenTimeMs = System.currentTimeMillis()
+                            calloutHistory.add(Triple(bestName, lat, lon))
+                            if (calloutHistory.size > 20) calloutHistory.removeAt(0)
                         }
                     }
                 }
@@ -899,6 +912,209 @@ class MainActivity : Activity() {
         }
         val open = PriorityQueue<Int>(compareBy { f[it] ?: Double.MAX_VALUE })
         g[startNode] = 0.0; f[startNode] = h(startNode); open.add(startNode)
+        while (open.isNotEmpty()) {
+            val u = open.poll()
+            if (u == endNode) break
+            if (closed.contains(u)) continue
+            closed.add(u)
+            adj[u]?.forEach { (v, eid) ->
+                if (closed.contains(v)) return@forEach
+                val ow = oneWays[eid] ?: 0
+                if (ow == 1 && u > v) return@forEach
+                if (ow == -1 && u < v) return@forEach
+                val (ula, ulo) = nodes[u] ?: return@forEach
+                val (vla, vlo) = nodes[v] ?: return@forEach
+                val br = bearingDeg(ula, ulo, vla, vlo)
+                val prev = prevBear[u]
+                val turnPenalty = if (prev == null) 0.0 else {
+                    val a = abs(angleDiff(br, prev))
+                    when { a < 20.0 -> 0.0; a < 60.0 -> 15.0; a < 140.0 -> 40.0; else -> 200.0 }
+                }
+                val tentative = (g[u] ?: Double.MAX_VALUE) + (lens[eid] ?: 0.0) + turnPenalty
+                if (tentative < (g[v] ?: Double.MAX_VALUE)) {
+                    came[v] = u; prevBear[v] = br; g[v] = tentative
+                    f[v] = tentative + h(v); open.add(v)
+                }
+            }
+        }
+        if (!came.containsKey(endNode)) return emptyList()
+        val path = ArrayList<Int>()
+        var c = endNode
+        while (c != startNode) { path.add(c); c = came[c] ?: break }
+        path.add(startNode); path.reverse()
+        return path
+    }
+
+    private fun nodeLatOf(db: SQLiteDatabase, id: Int): Double {
+        db.rawQuery("SELECT lat FROM nodes WHERE id=?", arrayOf(id.toString())).use { c ->
+            if (c.moveToFirst()) return c.getDouble(0)
+        }
+        return 0.0
+    }
+    private fun nodeLonOf(db: SQLiteDatabase, id: Int): Double {
+        db.rawQuery("SELECT lon FROM nodes WHERE id=?", arrayOf(id.toString())).use { c ->
+            if (c.moveToFirst()) return c.getDouble(0)
+        }
+        return 0.0
+    }
+
+    private fun openRouteDialog() {
+        val input = EditText(this).apply {
+            hint = "e.g. Stearns, Cross, Amherst, Peasley"
+            setSingleLine(false)
+            textSize = 14f
+        }
+
+        val recent = calloutHistory.takeLast(5).map { it.first }.distinct()
+        val builder = AlertDialog.Builder(this)
+            .setTitle("Route via waypoints")
+            .setMessage(if (recent.isNotEmpty()) "Recent: " + recent.joinToString(", ") else "")
+            .setView(input)
+            .setPositiveButton("GO") { _, _ ->
+                val q = input.text.toString()
+                if (q.isNotBlank()) startTextRoute(q)
+            }
+            .setNegativeButton("Cancel", null)
+
+        if (recent.isNotEmpty()) {
+            builder.setNeutralButton("Use recent") { _, _ ->
+                input.setText(recent.joinToString(", "))
+            }
+        }
+        builder.show()
+    }
+
+    private fun startTextRoute(query: String) {
+        val parts = query.split(",", ";", "->", Regex("\\s+via\\s+", RegexOption.IGNORE_CASE))
+            .map { it.trim() }.filter { it.isNotEmpty() }
+        if (parts.isEmpty()) { instructionView.text = "route: empty"; return }
+
+        routeExecutor.execute {
+            val db = graphDb ?: run { mainHandler.post { instructionView.text = "graph missing" }; return@execute }
+            try {
+                val startNode = nearestNodeInBbox(db, curLat, curLon)
+                if (startNode < 0) { mainHandler.post { instructionView.text = "no nearby road" }; return@execute }
+
+                val seq = ArrayList<Int>()
+                seq.add(startNode)
+                var prevLat = curLat; var prevLon = curLon
+                val resolved = ArrayList<String>()
+
+                for (raw in parts) {
+                    // Try callout history first (exact name match, case-insensitive)
+                    val hist = calloutHistory.lastOrNull { it.first.equals(raw, ignoreCase = true) }
+                    val wp: Pair<Double, Double>?
+                    if (hist != null) {
+                        wp = hist.second to hist.third
+                    } else {
+                        wp = geocodeStreet(db, raw.replace(Regex("^\\d+\\s+"), "").trim(), prevLat, prevLon)
+                    }
+                    if (wp == null) { mainHandler.post { instructionView.text = "not found: $raw" }; return@execute }
+                    val n = nearestNodeInBbox(db, wp.first, wp.second)
+                    if (n < 0) { mainHandler.post { instructionView.text = "no node: $raw" }; return@execute }
+                    seq.add(n); resolved.add(raw)
+                    prevLat = wp.first; prevLon = wp.second
+                }
+
+                val full = ArrayList<Int>()
+                for (i in 0 until seq.size - 1) {
+                    val seg = computeRouteAStar(db, seq[i], seq[i + 1])
+                    if (seg.isEmpty()) { mainHandler.post { instructionView.text = "no segment ${resolved.getOrNull(i) ?: i}" }; return@execute }
+                    if (full.isNotEmpty()) full.removeAt(full.size - 1)
+                    full.addAll(seg)
+                }
+
+                val nodesMap = HashMap<Int, Pair<Double, Double>>()
+                val idList = full.joinToString(",")
+                db.rawQuery("SELECT id, lat, lon FROM nodes WHERE id IN ($idList)", null).use { c ->
+                    while (c.moveToNext()) nodesMap[c.getInt(0)] = c.getDouble(1) to c.getDouble(2)
+                }
+
+                routeNodes = full.toIntArray()
+                routeLat = DoubleArray(full.size); routeLon = DoubleArray(full.size)
+                for (i in full.indices) {
+                    val (la, lo) = nodesMap[full[i]] ?: continue
+                    routeLat[i] = la; routeLon[i] = lo
+                }
+                routeNodeIdx = 0; routeActive = true; arrivedAnnounced = false
+                lastTurnAnnouncedNode = -1; lastTurnAnnouncedKind = ""
+
+                val lls = full.map { n -> val (la, lo) = nodesMap[n]!!; Point.fromLngLat(lo, la) }
+                val line = LineString.fromLngLats(lls)
+                mainHandler.post {
+                    try {
+                        routeSource?.setGeoJson(Feature.fromGeometry(line))
+                        instructionView.text = "ROUTE: ${full.size} nodes via ${resolved.joinToString(" > ")}"
+                    } catch (t: Throwable) { instructionView.text = "draw err: ${t.message}" }
+                }
+            } catch (t: Throwable) {
+                mainHandler.post { instructionView.text = "route err: ${t.message}" }
+            }
+        }
+    }
+
+    private fun geocodeStreet(db: SQLiteDatabase, term: String, refLat: Double, refLon: Double): Pair<Double, Double>? {
+        val like = "%${term.replace("'", "''")}%"
+        var bestLat = 0.0; var bestLon = 0.0; var bestD = Double.MAX_VALUE; var found = false
+        db.rawQuery("SELECT lat1,lon1,lat2,lon2 FROM roads WHERE name LIKE ? LIMIT 200", arrayOf(like)).use { c ->
+            while (c.moveToNext()) {
+                val la1 = c.getDouble(0); val lo1 = c.getDouble(1)
+                val la2 = c.getDouble(2); val lo2 = c.getDouble(3)
+                val mla = (la1 + la2) / 2; val mlo = (lo1 + lo2) / 2
+                val dn = (mla - refLat) * 111320.0
+                val de = (mlo - refLon) * 111320.0 * cos(Math.toRadians(refLat))
+                val d = dn*dn + de*de
+                if (d < bestD) { bestD = d; bestLat = mla; bestLon = mlo; found = true }
+            }
+        }
+        return if (found) bestLat to bestLon else null
+    }
+
+    private fun computeRouteAStar(db: SQLiteDatabase, startNode: Int, endNode: Int): List<Int> {
+        if (startNode == endNode) return listOf(startNode)
+        val sLat = nodeLatOf(db, startNode); val sLon = nodeLonOf(db, startNode)
+        val eLat = nodeLatOf(db, endNode); val eLon = nodeLonOf(db, endNode)
+        val margin = 0.15
+        val minLat = min(sLat, eLat) - margin; val maxLat = max(sLat, eLat) + margin
+        val minLon = min(sLon, eLon) - margin; val maxLon = max(sLon, eLon) + margin
+
+        val nodes = HashMap<Int, Pair<Double, Double>>()
+        db.rawQuery("SELECT id,lat,lon FROM nodes WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?",
+            arrayOf(minLat.toString(), maxLat.toString(), minLon.toString(), maxLon.toString())).use { c ->
+            while (c.moveToNext()) nodes[c.getInt(0)] = c.getDouble(1) to c.getDouble(2)
+        }
+        if (!nodes.containsKey(startNode) || !nodes.containsKey(endNode)) return emptyList()
+
+        val adj = HashMap<Int, MutableList<Pair<Int, Int>>>()
+        val lens = HashMap<Int, Double>(); val oneWays = HashMap<Int, Int>()
+        db.rawQuery("SELECT id,a,b,len_m,COALESCE(klass,''),COALESCE(oneway,0) FROM edges", null).use { c ->
+            while (c.moveToNext()) {
+                val id = c.getInt(0); val a = c.getInt(1); val b = c.getInt(2)
+                if (!nodes.containsKey(a) || !nodes.containsKey(b)) continue
+                val len = c.getDouble(3); val klass = c.getString(4) ?: ""; val ow = c.getInt(5)
+                val w = when (klass.lowercase()) {
+                    "motorway","trunk","primary" -> 1.0
+                    "secondary","tertiary" -> 1.1
+                    "residential","unclassified" -> 1.25
+                    "service","track","path" -> 1.6
+                    else -> 1.3
+                }
+                lens[id] = len * w; oneWays[id] = ow
+                adj.getOrPut(a){ mutableListOf() }.add(b to id)
+                adj.getOrPut(b){ mutableListOf() }.add(a to id)
+            }
+        }
+
+        val g = HashMap<Int, Double>(); val f = HashMap<Int, Double>(); val came = HashMap<Int, Int>()
+        val prevBear = HashMap<Int, Double>(); val closed = HashSet<Int>()
+        fun h(n: Int): Double {
+            val (la, lo) = nodes[n] ?: return Double.MAX_VALUE
+            val (ela, elo) = nodes[endNode] ?: return 0.0
+            return haversineM(la, lo, ela, elo)
+        }
+        val open = PriorityQueue<Int>(compareBy { f[it] ?: Double.MAX_VALUE })
+        g[startNode] = 0.0; f[startNode] = h(startNode); open.add(startNode)
+
         while (open.isNotEmpty()) {
             val u = open.poll()
             if (u == endNode) break
