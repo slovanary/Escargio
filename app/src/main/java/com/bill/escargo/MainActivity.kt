@@ -422,7 +422,8 @@ class MainActivity : Activity() {
             try {
                 val startNode = nearestNodeInBbox(db, curLat, curLon)
                 if (startNode < 0) { mainHandler.post { instructionView.text = "no nearby road" }; return@execute }
-                val seq = ArrayList<Int>(); seq.add(startNode)
+                val seq = ArrayList<Int>()
+                val resolvedNames = ArrayList<String>(); seq.add(startNode)
                 val resolvedNames = ArrayList<String>()
                 var pLat = curLat; var pLon = curLon
                 for (raw in parts) {
@@ -460,7 +461,7 @@ class MainActivity : Activity() {
         mainHandler.post {
             try {
                 routeSource?.setGeoJson(Feature.fromGeometry(line))
-                instructionView.text = "ROUTE: ${path.size} nodes\nvia " + resolvedNames.joinToString(" > ")
+                instructionView.text = "ROUTE: ${path.size} nodes"
             } catch (t: Throwable) { instructionView.text = "draw err: ${t.message}" }
         }
     }
