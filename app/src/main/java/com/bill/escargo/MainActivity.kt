@@ -389,6 +389,7 @@ class MainActivity : Activity() {
     private fun routeTo(destLat: Double, destLon: Double) {
         routeExecutor.execute {
             routeActive = false
+            mainHandler.post { try { routeSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray())) } catch (_: Exception) {} }
             val db = graphDb ?: return@execute
             try {
                 val startNode = nearestNodeInBbox(db, curLat, curLon)
@@ -420,6 +421,7 @@ class MainActivity : Activity() {
         if (parts.isEmpty()) { instructionView.text = "route: empty"; return }
         routeExecutor.execute {
             routeActive = false
+            mainHandler.post { try { routeSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray())) } catch (_: Exception) {} }
             val db = graphDb ?: return@execute
             try {
                 val startNode = nearestNodeInBbox(db, curLat, curLon)
@@ -455,6 +457,10 @@ class MainActivity : Activity() {
         }
         routeNodes = path.toIntArray()
         routeLat = DoubleArray(path.size); routeLon = DoubleArray(path.size)
+        routeNodeIdx = 0
+        arrivedAnnounced = false
+        lastTurnKey = ""
+        lastTurnAtMs = 0L
         for (i in path.indices) { val (la, lo) = nmap[path[i]] ?: continue; routeLat[i] = la; routeLon[i] = lo }
         routeNodeIdx = 0; routeActive = true; arrivedAnnounced = false
         lastTurnKey = ""; lastTurnAtMs = 0L
@@ -541,7 +547,8 @@ class MainActivity : Activity() {
                         "motorway","trunk","primary" -> 1.0
                         "secondary","tertiary" -> 1.1
                         "residential","unclassified" -> 1.25
-                        "service","track","path","connector" -> 1.6
+                        "service","track","path" -> 1.6
+                        "connector" -> 3.0
                         else -> 1.3
                     }
                     out.add(v to len * w)
