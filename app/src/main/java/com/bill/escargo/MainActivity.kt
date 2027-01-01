@@ -563,7 +563,7 @@ class MainActivity : Activity() {
                 var pLat = startPt.first; var pLon = startPt.second
 
                 for (raw in vias) {
-                    val wp = geocodeStreet(db, raw, pLat, pLon)
+                    val wp: Pair<Double,Double>? = parseLatLon(raw) ?: geocodeStreet(db, raw, pLat, pLon)
                     if (wp == null) { mainHandler.post { instructionView.text = "not found: $raw" }; return@execute }
                     val n = nearestNodeInBbox(db, wp.first, wp.second)
                     if (n < 0) { mainHandler.post { instructionView.text = "no node: $raw" }; return@execute }
@@ -602,7 +602,7 @@ class MainActivity : Activity() {
                 val seq = ArrayList<Int>(); seq.add(startNode)
                 var pLat = startPt.first; var pLon = startPt.second
                 for (raw in vias) {
-                    val wp = geocodeStreet(db, raw, pLat, pLon)
+                    val wp: Pair<Double,Double>? = parseLatLon(raw) ?: geocodeStreet(db, raw, pLat, pLon)
                     if (wp == null) { mainHandler.post { instructionView.text = "not found: $raw" }; return@execute }
                     val n = nearestNodeInBbox(db, wp.first, wp.second)
                     if (n < 0) { mainHandler.post { instructionView.text = "no node: $raw" }; return@execute }
