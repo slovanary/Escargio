@@ -390,7 +390,7 @@ class MainActivity : Activity() {
         routeExecutor.execute {
             routeActive = false
             mainHandler.post { try { routeSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray())) } catch (_: Exception) {} }
-            val db = graphDb ?: return@execute
+            val db = graphDb ?: run { mainHandler.post { instructionView.text = "graphDb NULL" }; return@execute }
             try {
                 val startNode = nearestNodeInBbox(db, curLat, curLon)
                 val endNode = nearestNodeInBbox(db, destLat, destLon)
@@ -426,6 +426,7 @@ class MainActivity : Activity() {
             .setTitle("Plan route")
             .setView(ll)
             .setPositiveButton("GO") { _, _ ->
+                instructionView.text = "GO tapped"
                 val startStr = startEdit.text.toString().trim()
                 val viaStr = viaEdit.text.toString().trim()
                 val destStr = destEdit.text.toString().trim()
@@ -457,10 +458,11 @@ class MainActivity : Activity() {
     }
 
     private fun routeWithStartAndDest(startPt: Pair<Double, Double>, vias: List<String>, destStr: String) {
+        mainHandler.post { instructionView.text = "rws: ${startPt.first},${startPt.second} dest=$destStr vias=$vias" }
         routeExecutor.execute {
             routeActive = false
             mainHandler.post { try { routeSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray())) } catch (_: Exception) {} }
-            val db = graphDb ?: return@execute
+            val db = graphDb ?: run { mainHandler.post { instructionView.text = "graphDb NULL" }; return@execute }
             try {
                 val startNode = nearestNodeInBbox(db, startPt.first, startPt.second)
                 if (startNode < 0) { mainHandler.post { instructionView.text = "no road near start" }; return@execute }
@@ -502,7 +504,7 @@ class MainActivity : Activity() {
         routeExecutor.execute {
             routeActive = false
             mainHandler.post { try { routeSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray())) } catch (_: Exception) {} }
-            val db = graphDb ?: return@execute
+            val db = graphDb ?: run { mainHandler.post { instructionView.text = "graphDb NULL" }; return@execute }
             try {
                 val startNode = nearestNodeInBbox(db, curLat, curLon)
                 if (startNode < 0) { mainHandler.post { instructionView.text = "no nearby road" }; return@execute }
