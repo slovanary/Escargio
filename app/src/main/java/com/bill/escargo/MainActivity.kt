@@ -439,8 +439,8 @@ class MainActivity : Activity() {
         val pdLat = pendingDestLat; val pdLon = pendingDestLon
         if (pdLat != null && pdLon != null) {
             val name = reverseGeocodeRoadName(pdLat, pdLon)
-            if (name != null && name.isNotBlank()) destEdit.setText(name)
-            else destEdit.setText(String.format(Locale.US, "%.5f,%.5f", pdLat, pdLon))
+            if (name != null && name.isNotBlank()) destEdit.setText(name as CharSequence)
+            else destEdit.setText((String.format(Locale.US, "%.5f,%.5f", pdLat, pdLon)) as CharSequence)
         }
 
         ll.addView(startEdit)
@@ -518,6 +518,27 @@ class MainActivity : Activity() {
                 drawRoute(db, full)
             } catch (t: Throwable) { mainHandler.post { instructionView.text = "route err: ${t.message}" } }
         }
+    }
+
+    private fun reverseGeocodeRoadName(lat: Double, lon: Double): String? {
+        val db = roadsDb ?: return null
+        val cosLat = cos(Math.toRadians(lat))
+        var bestName: String? = null; var bestD = Double.MAX_VALUE
+        try {
+            db.rawQuery("SELECT name, lat1, lon1, lat2, lon2 FROM roads WHERE minlat < ? AND maxlat > ? AND minlon < ? AND maxlon > ? LIMIT 30",
+                arrayOf((lat+0.002).toString(), (lat-0.002).toString(), (lon+0.002).toString(), (lon-0.002).toString())).use { c ->
+                while (c.moveToNext()) {
+                    val name = c.getString(0)
+                    val la1 = c.getDouble(1); val lo1 = c.getDouble(2)
+                    val la2 = c.getDouble(3); val lo2 = c.getDouble(4)
+                    val mla = (la1+la2)/2; val mlo = (lo1+lo2)/2
+                    val dn = (mla-lat)*111320.0; val de = (mlo-lon)*111320.0*cosLat
+                    val d = dn*dn+de*de
+                    if (d < bestD) { bestD = d; bestName = name }
+                }
+            }
+        } catch (_: Exception) {}
+        return bestName
     }
 
     private fun parseLatLon(s: String): Pair<Double, Double>? {
