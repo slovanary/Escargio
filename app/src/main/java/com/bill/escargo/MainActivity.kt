@@ -424,7 +424,6 @@ class MainActivity : Activity() {
                 if (startNode < 0) { mainHandler.post { instructionView.text = "no nearby road" }; return@execute }
                 val seq = ArrayList<Int>()
                 val resolvedNames = ArrayList<String>(); seq.add(startNode)
-                val resolvedNames = ArrayList<String>()
                 var pLat = curLat; var pLon = curLon
                 for (raw in parts) {
                     val wp = geocodeStreet(roadsDb ?: db, raw, pLat, pLon)
