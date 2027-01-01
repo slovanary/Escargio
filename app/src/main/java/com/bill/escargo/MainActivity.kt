@@ -540,71 +540,74 @@ class MainActivity : Activity() {
 
     private fun computeRouteAStar(db: SQLiteDatabase, startNode: Int, endNode: Int): List<Int> {
         if (startNode == endNode) return listOf(startNode)
-        val sLat = nodeLatOf(db, startNode); val sLon = nodeLonOf(db, startNode)
-        val eLat = nodeLatOf(db, endNode); val eLon = nodeLonOf(db, endNode)
-        val margin = 0.15
-        val minLat = min(sLat, eLat) - margin; val maxLat = max(sLat, eLat) + margin
-        val minLon = min(sLon, eLon) - margin; val maxLon = max(sLon, eLon) + margin
-        val nodes = HashMap<Int, Pair<Double, Double>>()
-        db.rawQuery("SELECT id,lat,lon FROM nodes WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?",
-            arrayOf(minLat.toString(), maxLat.toString(), minLon.toString(), maxLon.toString())).use { c ->
-            while (c.moveToNext()) nodes[c.getInt(0)] = c.getDouble(1) to c.getDouble(2)
-        }
-        if (!nodes.containsKey(startNode) || !nodes.containsKey(endNode)) return emptyList()
-        val adj = HashMap<Int, MutableList<Pair<Int, Int>>>()
-        val lens = HashMap<Int, Double>(); val oneWays = HashMap<Int, Int>()
-        db.rawQuery("SELECT id,a,b,len_m,COALESCE(klass,''),COALESCE(oneway,0) FROM edges", null).use { c ->
-            while (c.moveToNext()) {
-                val id = c.getInt(0); val a = c.getInt(1); val b = c.getInt(2)
-                if (!nodes.containsKey(a) || !nodes.containsKey(b)) continue
-                val len = c.getDouble(3); val klass = c.getString(4) ?: ""; val ow = c.getInt(5)
-                val w = when (klass.lowercase()) {
-                    "motorway", "trunk", "primary" -> 1.0
-                    "secondary", "tertiary" -> 1.1
-                    "residential", "unclassified" -> 1.25
-                    "service", "track", "path" -> 1.6
-                    else -> 1.3
-                }
-                lens[id] = len * w; oneWays[id] = ow
-                adj.getOrPut(a) { mutableListOf() }.add(b to id)
-                adj.getOrPut(b) { mutableListOf() }.add(a to id)
+
+        fun nodeLatLon(id: Int): Pair<Double, Double>? {
+            db.rawQuery("SELECT lat,lon FROM nodes WHERE id=?", arrayOf(id.toString())).use { c ->
+                if (c.moveToNext()) return c.getDouble(0) to c.getDouble(1)
             }
+            return null
         }
-        val g = HashMap<Int, Double>(); val f = HashMap<Int, Double>(); val came = HashMap<Int, Int>()
-        val prevBear = HashMap<Int, Double>(); val closed = HashSet<Int>()
-        fun h(n: Int): Double {
-            val (la, lo) = nodes[n] ?: return Double.MAX_VALUE
-            val (ela, elo) = nodes[endNode] ?: return 0.0
-            return haversineM(la, lo, ela, elo)
+        fun neighbors(u: Int): List<Pair<Int, Double>> {
+            val out = ArrayList<Pair<Int, Double>>()
+            db.rawQuery("SELECT a,b,len_m,COALESCE(klass,'') FROM edges WHERE a=? OR b=?",
+                arrayOf(u.toString(), u.toString())).use { c ->
+                while (c.moveToNext()) {
+                    val a = c.getInt(0); val b = c.getInt(1)
+                    val v = if (a == u) b else a
+                    val len = c.getDouble(2)
+                    val klass = c.getString(3) ?: ""
+                    val w = when (klass.lowercase()) {
+                        "motorway","trunk","primary" -> 1.0
+                        "secondary","tertiary" -> 1.1
+                        "residential","unclassified" -> 1.25
+                        "service","track","path","connector" -> 1.6
+                        else -> 1.3
+                    }
+                    out.add(v to len * w)
+                }
+            }
+            return out
         }
+
+        val endLL = nodeLatLon(endNode) ?: return emptyList()
+        fun h(id: Int): Double {
+            val ll = nodeLatLon(id) ?: return Double.MAX_VALUE
+            return haversineM(ll.first, ll.second, endLL.first, endLL.second)
+        }
+
+        val g = HashMap<Int, Double>()
+        val f = HashMap<Int, Double>()
+        val came = HashMap<Int, Int>()
+        val closed = HashSet<Int>()
         val open = PriorityQueue<Int>(compareBy { f[it] ?: Double.MAX_VALUE })
+
         g[startNode] = 0.0; f[startNode] = h(startNode); open.add(startNode)
+
         while (open.isNotEmpty()) {
-            val u = open.poll(); if (u == endNode) break
-            if (closed.contains(u)) continue; closed.add(u)
-            adj[u]?.forEach { (v, eid) ->
-                if (closed.contains(v)) return@forEach
-                val ow = oneWays[eid] ?: 0
-                if (ow == 1 && u > v) return@forEach
-                if (ow == -1 && u < v) return@forEach
-                val (ula, ulo) = nodes[u] ?: return@forEach
-                val (vla, vlo) = nodes[v] ?: return@forEach
-                val br = bearingDeg(ula, ulo, vla, vlo)
-                val prev = prevBear[u]
-                val tp = if (prev == null) 0.0 else {
-                    val a = abs(angleDiff(br, prev))
-                    when { a < 20.0 -> 0.0; a < 60.0 -> 15.0; a < 140.0 -> 40.0; else -> 200.0 }
-                }
-                val tentative = (g[u] ?: Double.MAX_VALUE) + (lens[eid] ?: 0.0) + tp
+            val u = open.poll()
+            if (u == endNode) break
+            if (!closed.add(u)) continue
+            val gu = g[u] ?: continue
+            for ((v, edgeCost) in neighbors(u)) {
+                if (closed.contains(v)) continue
+                val tentative = gu + edgeCost
                 if (tentative < (g[v] ?: Double.MAX_VALUE)) {
-                    came[v] = u; prevBear[v] = br; g[v] = tentative; f[v] = tentative + h(v); open.add(v)
+                    came[v] = u
+                    g[v] = tentative
+                    f[v] = tentative + h(v)
+                    open.add(v)
                 }
             }
         }
+
         if (!came.containsKey(endNode)) return emptyList()
-        val path = ArrayList<Int>(); var c = endNode
-        while (c != startNode) { path.add(c); c = came[c] ?: break }
-        path.add(startNode); path.reverse(); return path
+        val path = ArrayList<Int>()
+        var c = endNode
+        while (c != startNode) {
+            path.add(c); c = came[c] ?: break
+        }
+        path.add(startNode); path.reverse()
+        return path
     }
 
     private fun nodeLatOf(db: SQLiteDatabase, id: Int): Double {
