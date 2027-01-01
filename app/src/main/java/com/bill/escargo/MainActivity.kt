@@ -626,10 +626,11 @@ class MainActivity : Activity() {
                     val w = when (klass.lowercase()) {
                         "motorway","trunk","primary" -> 1.0
                         "secondary","tertiary" -> 1.1
-                        "residential","unclassified" -> 1.25
+                        "residential","unclassified" -> 1.5
                         "service","track","path" -> 1.6
-                        "connector" -> 3.0
-                        else -> 1.3
+                        "connector" -> 5.0
+                        "snap" -> 1.6
+                        else -> 1.4
                     }
                     out.add(v to len * w)
                 }
