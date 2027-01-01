@@ -763,6 +763,8 @@ class MainActivity : Activity() {
                             lastSpokenTimeMs = System.currentTimeMillis()
                             calloutHistory.add(Triple(bestName, lat, lon))
                             if (calloutHistory.size > 20) calloutHistory.removeAt(0)
+                            calloutHistory.add(Triple(bestName, lat, lon))
+                            if (calloutHistory.size > 20) calloutHistory.removeAt(0)
                         }
                     }
                 }
