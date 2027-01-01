@@ -227,6 +227,7 @@ class MainActivity : Activity() {
             }
         }
         centerButton = centerBtn
+        centerBtn.setOnLongClickListener { openRouteDialog(); true }
         root.addView(centerBtn, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT
@@ -241,6 +242,7 @@ class MainActivity : Activity() {
         ))
 
         setContentView(root)
+        diagView.text = "BUILD 1.1  children=" + root.childCount
 
         // Floating ROUTE button at top-right of the map
         val floatingRouteBtn = Button(this).apply {
