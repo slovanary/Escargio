@@ -470,9 +470,14 @@ class MainActivity : Activity() {
                 if (startPt == null) { instructionView.text = "bad start coords"; return@setPositiveButton }
 
                 val destPt = parseLatLon(destStr)
-                val vias = if (viaStr.isBlank()) emptyList()
-                else viaStr.split(Regex("[,;]|->|\\s+via\\s+", RegexOption.IGNORE_CASE))
-                    .map { it.trim() }.filter { it.isNotEmpty() }
+                val vias = if (viaStr.isBlank()) emptyList() else {
+                    val coordRegex = Regex("-?\\d+\\.\\d+\\s*,\\s*-?\\d+\\.\\d+")
+                    val coordTokens = coordRegex.findAll(viaStr).map { it.value.trim() }.toList()
+                    val remaining = coordRegex.replace(viaStr, " ")
+                    val nameTokens = remaining.split(Regex("[,;]|->|\\s+via\\s+", RegexOption.IGNORE_CASE))
+                        .map { it.trim() }.filter { it.isNotEmpty() }
+                    coordTokens + nameTokens
+                }
 
                 if (destPt != null) {
                     routeWithStartAndDestCoords(startPt, vias, destPt)
