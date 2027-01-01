@@ -429,6 +429,7 @@ class MainActivity : Activity() {
                     val wp = geocodeStreet(roadsDb ?: db, raw, pLat, pLon)
                     if (wp == null) { mainHandler.post { instructionView.text = "not found: $raw" }; return@execute }
                     val n = nearestNodeInBbox(db, wp.first, wp.second)
+                    mainHandler.post { instructionView.text = String.format(Locale.US, "wp %s -> %.4f,%.4f node=%d", raw, wp.first, wp.second, n) }
                     if (n < 0) { mainHandler.post { instructionView.text = "no node: $raw" }; return@execute }
                     resolvedNames.add(raw + "@" + String.format(Locale.US, "%.4f,%.4f", wp.first, wp.second))
                     seq.add(n); pLat = wp.first; pLon = wp.second
@@ -436,7 +437,7 @@ class MainActivity : Activity() {
                 val full = ArrayList<Int>()
                 for (i in 0 until seq.size - 1) {
                     val seg = computeRouteAStar(db, seq[i], seq[i + 1])
-                    if (seg.isEmpty()) { mainHandler.post { instructionView.text = "no segment $i" }; return@execute }
+                    if (seg.isEmpty()) { mainHandler.post { instructionView.text = "no segment $i from node ${seq[i]} to ${seq[i+1]}" }; return@execute }
                     if (full.isNotEmpty()) full.removeAt(full.size - 1)
                     full.addAll(seg)
                 }
