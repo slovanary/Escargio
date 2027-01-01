@@ -194,12 +194,6 @@ class MainActivity : Activity() {
             setPadding(16, 0, 16, 12)
         }
         overlay.addView(diagView)
-        val routeButton = Button(this).apply {
-            text = "ROUTE"
-            textSize = 14f
-            setOnClickListener { openRouteDialog() }
-        }
-        overlay.addView(routeButton)
 
 
         val inputRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -247,6 +241,23 @@ class MainActivity : Activity() {
         ))
 
         setContentView(root)
+
+        // Floating ROUTE button at top-right of the map
+        val floatingRouteBtn = Button(this).apply {
+            text = "ROUTE"
+            textSize = 14f
+            setBackgroundColor(android.graphics.Color.parseColor("#1E78FF"))
+            setTextColor(android.graphics.Color.WHITE)
+            setOnClickListener { openRouteDialog() }
+        }
+        val btnLp = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        )
+        btnLp.gravity = android.view.Gravity.TOP or android.view.Gravity.END
+        btnLp.topMargin = 40
+        btnLp.marginEnd = 24
+        root.addView(floatingRouteBtn, btnLp)
         overlay.bringToFront()
 
                     gravity = android.view.Gravity.TOP or android.view.Gravity.END
