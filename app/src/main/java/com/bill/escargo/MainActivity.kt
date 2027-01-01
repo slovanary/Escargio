@@ -403,16 +403,96 @@ class MainActivity : Activity() {
     }
 
     private fun openRouteDialog() {
-        val input = EditText(this).apply { hint = "e.g. Stearns, Ponemah, Amherst"; textSize = 14f }
+        val ll = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        val startEdit = EditText(this).apply {
+            hint = "Start (blank = current GPS)"
+            setText(String.format(Locale.US, "%.5f,%.5f", curLat, curLon))
+            textSize = 13f
+        }
+        val viaEdit = EditText(this).apply {
+            hint = "Via streets (comma separated)"
+            textSize = 13f
+        }
+        val destEdit = EditText(this).apply {
+            hint = "Destination street"
+            textSize = 13f
+        }
+        ll.addView(startEdit)
+        ll.addView(viaEdit)
+        ll.addView(destEdit)
+
         AlertDialog.Builder(this)
-            .setTitle("Route via waypoints")
-            .setView(input)
+            .setTitle("Plan route")
+            .setView(ll)
             .setPositiveButton("GO") { _, _ ->
-                val q = input.text.toString()
-                if (q.isNotBlank()) routeViaText(q)
+                val startStr = startEdit.text.toString().trim()
+                val viaStr = viaEdit.text.toString().trim()
+                val destStr = destEdit.text.toString().trim()
+
+                val startPt: Pair<Double, Double>? = if (startStr.isBlank()) {
+                    curLat to curLon
+                } else {
+                    parseLatLon(startStr)
+                }
+                if (startPt == null) { instructionView.text = "bad start coords"; return@setPositiveButton }
+                if (destStr.isBlank()) { instructionView.text = "missing destination"; return@setPositiveButton }
+
+                val vias = if (viaStr.isBlank()) emptyList()
+                else viaStr.split(",", ";", "->", Regex("\\s+via\\s+", RegexOption.IGNORE_CASE))
+                    .map { it.trim() }.filter { it.isNotEmpty() }
+
+                routeWithStartAndDest(startPt, vias, destStr)
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun parseLatLon(s: String): Pair<Double, Double>? {
+        val parts = s.split(",").map { it.trim() }
+        if (parts.size != 2) return null
+        val la = parts[0].toDoubleOrNull() ?: return null
+        val lo = parts[1].toDoubleOrNull() ?: return null
+        return la to lo
+    }
+
+    private fun routeWithStartAndDest(startPt: Pair<Double, Double>, vias: List<String>, destStr: String) {
+        routeExecutor.execute {
+            routeActive = false
+            mainHandler.post { try { routeSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray())) } catch (_: Exception) {} }
+            val db = graphDb ?: return@execute
+            try {
+                val startNode = nearestNodeInBbox(db, startPt.first, startPt.second)
+                if (startNode < 0) { mainHandler.post { instructionView.text = "no road near start" }; return@execute }
+
+                val seq = ArrayList<Int>(); seq.add(startNode)
+                var pLat = startPt.first; var pLon = startPt.second
+
+                for (raw in vias) {
+                    val wp = geocodeStreet(db, raw, pLat, pLon)
+                    if (wp == null) { mainHandler.post { instructionView.text = "not found: $raw" }; return@execute }
+                    val n = nearestNodeInBbox(db, wp.first, wp.second)
+                    if (n < 0) { mainHandler.post { instructionView.text = "no node: $raw" }; return@execute }
+                    seq.add(n); pLat = wp.first; pLon = wp.second
+                }
+
+                val destWp = geocodeStreet(db, destStr, pLat, pLon)
+                if (destWp == null) { mainHandler.post { instructionView.text = "not found: $destStr" }; return@execute }
+                val destNode = nearestNodeInBbox(db, destWp.first, destWp.second)
+                if (destNode < 0) { mainHandler.post { instructionView.text = "no node: $destStr" }; return@execute }
+                seq.add(destNode)
+
+                val full = ArrayList<Int>()
+                for (i in 0 until seq.size - 1) {
+                    val seg = computeRouteAStar(db, seq[i], seq[i + 1])
+                    if (seg.isEmpty()) { mainHandler.post { instructionView.text = "no segment $i" }; return@execute }
+                    if (full.isNotEmpty()) full.removeAt(full.size - 1)
+                    full.addAll(seg)
+                }
+
+                drawRoute(db, full)
+            } catch (t: Throwable) { mainHandler.post { instructionView.text = "route err: ${t.message}" } }
+        }
     }
 
     private fun routeViaText(query: String) {
