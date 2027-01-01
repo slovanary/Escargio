@@ -194,13 +194,13 @@ class MainActivity : Activity() {
             setPadding(16, 0, 16, 12)
         }
         overlay.addView(diagView)
-
-        val routeBtn = Button(this).apply {
+        val routeButton = Button(this).apply {
             text = "ROUTE"
-            textSize = 13f
+            textSize = 14f
             setOnClickListener { openRouteDialog() }
         }
-        overlay.addView(routeBtn)
+        overlay.addView(routeButton)
+
 
         val inputRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         routeEdit = EditText(this).apply {
@@ -247,6 +247,7 @@ class MainActivity : Activity() {
         ))
 
         setContentView(root)
+        overlay.bringToFront()
 
                     gravity = android.view.Gravity.TOP or android.view.Gravity.END
             topMargin = 40
