@@ -439,7 +439,7 @@ class MainActivity : Activity() {
                 if (destStr.isBlank()) { instructionView.text = "missing destination"; return@setPositiveButton }
 
                 val vias = if (viaStr.isBlank()) emptyList()
-                else viaStr.split(",", ";", "->", Regex("\\s+via\\s+", RegexOption.IGNORE_CASE))
+                else viaStr.split(Regex("[,;]|->|\\s+via\\s+", RegexOption.IGNORE_CASE))
                     .map { it.trim() }.filter { it.isNotEmpty() }
 
                 routeWithStartAndDest(startPt, vias, destStr)
