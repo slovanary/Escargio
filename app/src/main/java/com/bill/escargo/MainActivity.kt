@@ -414,7 +414,7 @@ class MainActivity : Activity() {
     }
 
     private fun routeViaText(query: String) {
-        val parts = query.split(",", ";", "->", Regex("\\s+via\\s+", RegexOption.IGNORE_CASE))
+        val parts = query.split(Regex("[,;]|->|\\s+via\\s+", RegexOption.IGNORE_CASE))
             .map { it.trim() }.filter { it.isNotEmpty() }
         if (parts.isEmpty()) { instructionView.text = "route: empty"; return }
         routeExecutor.execute {
